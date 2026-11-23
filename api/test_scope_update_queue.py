@@ -66,6 +66,10 @@ class ScopeUpdateQueueTests(ServerTestCase):
         self.assertIsNone(self.reprocess()['job'])
         self.assertEqual(self.jobs(), [])
 
+    def test_explicit_reprocess_accepts_previously_ignored_chats(self):
+        self.process(self.upload(self.owner, texts=['Mengirim gambar']))
+        self.assertEqual(self.reprocess()['job']['status'], 'queued')
+
     def test_saving_only_marks_results_out_of_date_until_an_admin_reprocesses(self):
         from worker import process_maintenance
         self.seed()

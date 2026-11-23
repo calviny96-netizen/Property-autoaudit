@@ -376,7 +376,16 @@ def strip_top_contact(text):
     return "\n".join(lines[phones[-1] + 1:]).strip("\n") if all(contact_line(line) for line in head) else text
 
 
+_CONTACT_THEN_BRIEF = re.compile(r"\b(?:cari (?:sewa|beli)|buyer request|renter request)\b", re.I)
+
+
 def split_contact(text):
+    prefix = re.match(r"^[^\w]*hub(?:ungi)?\s*:", text, re.I)
+    first_phone = _PHONE_RE.search(text, prefix.end()) if prefix else None
+    if first_phone:
+        tail = text[first_phone.end():].lstrip(" .*:-")
+        if _CONTACT_THEN_BRIEF.match(tail):
+            return tail, text[:first_phone.end()].strip()
     # Contact headings work both in multiline bubbles and flattened exports.
     markers = list(re.finditer(_CONTACT_MARKER, text, re.I))
     marker = next((m for m in reversed(markers) if not _SIG_CORE.search(text[m.end():])), None)
@@ -1846,6 +1855,13 @@ _REQUEST_PHRASES = re.compile(
     r"|\blooking\s+for\b|\bwant(?:s|ed)?\s+to\s+(?:buy|rent)\b|\bwt[br]\b|^\s*(?:buyer|renter)\b")
 
 
+# Broker shorthand that describes an actual brief, including requests without a standard heading.
+_BROKER_BRIEF = re.compile(
+    r"^\s*(?:hot|urgent)\s+(?:buyer|renter)\s+(?:rumah|ruko|gudang|tanah|apartemen|pabrik|kavling|hot buyer pasti beli)\b"
+    r"|\b(?:buyer end user cari|(?:buyer|renter) (?:requst|rekues)\b|klien cari perpanjang sewa|klien lama order pasti sewa)\b"
+)
+
+
 def _classification(text: str) -> tuple[str, float]:
     lower = normalized(text)
     if not lower or lower in NOISE_EXACT or len(lower) < 18:
@@ -1869,6 +1885,11 @@ def _classification(text: str) -> tuple[str, float]:
     if not property_hits and re.search(r"\blahan\b", lower):
         property_hits = 1  # "Lahan parkir dalam": no plot of land, but a property message all the same
     explicit_request = re.search(r"\b(?:dicari|buyer request|buyer need|request buyer|renter request|cari beli|cari sewa)\b", signal)
+    buyer_brief = (_BROKER_BRIEF.search(signal)
+                   or ('punya buyer' in signal and 'budget' in signal and re.search(r'\bshare (?:ya )?kalo ada\b', signal))
+                   or (re.search(r'\bada (?:yg|yang) pegang unit\b', signal) and 'klien minat' in signal))
+    if buyer_brief and not re.search(r'\b(?:dijual|disewakan|for sale|for rent)\b', signal):
+        return "buyer_request", 0.9
     sales_pitch = listing_hits or re.search(r"\b(?:ready|siap huni|bonus|furnished|pilihan yang tepat)\b", signal) or re.search(r"cari[^\n?]{0,100}\?", lower)
     concrete_stock = re.search(r"\bharga\b", signal) and re.search(r"\b(?:lt|luas tanah|lb)\b", signal)
     if concrete_stock and sales_pitch and not explicit_request:
@@ -3623,12 +3644,26 @@ def _segments(body):
     return parts
 
 
+_CLIENT_ITEM = re.compile(r"(?im)^[^\w\n]*(?:klien|client)\s+(\d{1,2})\b")
+
+
+def _client_parts(body):
+    items = list(_CLIENT_ITEM.finditer(body))
+    if len(items) < 2 or len({m[1] for m in items}) != len(items):
+        return None
+    header = body[:items[0].start()].strip()
+    if _classification(header)[0] != "buyer_request":
+        return None
+    chunks = [body[m.start():end].strip() for m, end in zip(items, [m.start() for m in items[1:]] + [len(body)])]
+    return _compose(header, chunks)
+
+
 def _find_segments(body):
     if len(body) < 40:
         return None
     lowered = body.lower()
-    parts = None
-    if len(_SECTION_MARK.findall(lowered)) >= 2:
+    parts = _client_parts(body) if _CLIENT_ITEM.search(body) else None
+    if not parts and len(_SECTION_MARK.findall(lowered)) >= 2:
         parts = _section_parts(body)
         if parts:
             parts = _expand_numbered(parts)

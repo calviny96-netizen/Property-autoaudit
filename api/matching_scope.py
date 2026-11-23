@@ -82,7 +82,7 @@ def history_scope_filter(conn, direction=None):
     return f' AND (me.buyer_entity IN ({monitored}) OR me.listing_entity IN ({monitored}))', params * 2
 
 
-def queue_scope_recompute(conn):
+def queue_scope_recompute(conn, *, include_ignored=False):
     """Refresh cached pairs after ownership changes in the same settings transaction.
 
     A processing job may already have read the previous rules. Flag it for one
@@ -94,8 +94,12 @@ def queue_scope_recompute(conn):
     scope = load_matching_scope(conn, workspace_id(), require_sales=False)
     if scope.mode == 'sales' and not scope.phones:
         return None
-    if not conn.execute("SELECT 1 FROM xm.documents WHERE company_id=current_setting('xm.workspace_id') AND active LIMIT 1").fetchone():
-        return None
+    if not _has_active_documents(conn):
+        # An explicit parser rebuild can recover a company's first document from ignored chats.
+        if not include_ignored or not conn.execute("""SELECT 1 FROM xm.raw_messages
+          WHERE company_id=current_setting('xm.workspace_id') AND duplicate_of IS NULL
+          AND classification='ignored' LIMIT 1""").fetchone():
+            return None
     active = conn.execute("SELECT * FROM xm.maintenance_jobs WHERE company_id=current_setting('xm.workspace_id') AND status IN ('queued','processing') ORDER BY created_at LIMIT 1 FOR UPDATE").fetchone()
     if active:
         if active['status'] == 'processing':
@@ -231,7 +235,7 @@ def queue_reprocess(conn, analysis_from=None):
         extend_analysis_window(conn, analysis_from)
     if scope.mode == 'sales' and not scope.phones:
         load_matching_scope(conn, workspace_id(), require_sales=True)  # explains the empty watchlist
-    job = queue_scope_recompute(conn)
+    job = queue_scope_recompute(conn, include_ignored=True)
     if job is None and not _has_active_documents(conn):
         # Nothing uploaded (or everything removed): there is nothing to bring up to date.
         conn.execute("""UPDATE xm.app_preferences SET reprocess_pending_since=NULL, reprocess_reasons='[]'::jsonb

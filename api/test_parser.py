@@ -1,7 +1,28 @@
 import unittest
-from parser import parse_message, score_range
+from parser import parse_bubble, parse_message, score_range
 
 class ParserRegression(unittest.TestCase):
+    def test_broker_briefs_and_listing_pitch(self):
+        for text in (
+            'HOT BUYER RUMAH SURABAYA BARAT, LT 250 up, Budget 4-5M',
+            'NEW buyer end user cari rumah siap huni. Harga mengikuti. LT minimal 450',
+            'RENTER REQUST. Gudang siap huni. Harga mengikuti, LB 500',
+            'Hub: Agen 081234567891. Cari sewa apartemen, budget 30 jt',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_bubble(text)[0].classification, 'buyer_request')
+        pitch = 'Punya buyer yang cari tanah luas? Dijual tanah LT 250, harga 4M'
+        self.assertEqual(parse_bubble(pitch)[0].classification, 'property_listing')
+
+    def test_numbered_clients_share_header_and_keep_individual_areas(self):
+        text = ('Renter cari sewa gudang Surabaya. Ada 2 klien.\n'
+                '*Klien 1 luas bangunan minim 3000 m2*\n*Klien 2 luas bangunan 1500-2000 m2*')
+        parts = parse_bubble(text)
+        self.assertEqual([(p.classification, p.transaction_type, p.categories) for p in parts],
+                         [('buyer_request', 'rent', ['warehouse'])] * 2)
+        self.assertEqual([(p.building_area_min, p.building_area_max) for p in parts], [(3000, None), (1500, 2000)])
+        self.assertNotEqual(parts[0].content_key, parts[1].content_key)
+
     def test_ready_listing(self):
         p=parse_message('''*Wisata Bukit Mas Surabaya Barat*
 *Yang butuh Rumah READY SIAP HUNI JAMIN INI COCOK 100%*_

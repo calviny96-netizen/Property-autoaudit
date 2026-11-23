@@ -90,7 +90,11 @@ export function ReprocessProvider({ children }: { children: ReactNode }) {
   const reprocess = useCallback(() => {
     setStarting(true);
     void api.post<ReprocessStatus>('/reprocess')
-      .then((next) => { setStatus(next); toast('Updating results…', { description: 'You can keep working. This takes a few minutes.' }); })
+      .then((next) => {
+        setStatus(next);
+        if (isRunning(next.job)) toast('Updating results…', { description: 'You can keep working.' });
+        else toast('No chats to reprocess');
+      })
       .catch((reason) => toast.danger(errorMessage(reason, 'Results could not be updated. Please try again.')))
       .finally(() => setStarting(false));
   }, [api]);
@@ -163,5 +167,15 @@ export function ReprocessBanner({ className }: { className?: string }) {
       </Notice>
     );
   }
-  return null;
+  if (!admin) return null;
+  return (
+    <div className={className}>
+      <Button size="sm" variant="secondary" isPending={starting} onPress={reprocess}>
+        <RefreshCw className="size-4" aria-hidden="true" />Reprocess data
+      </Button>
+      <p className="mt-2 text-caption text-muted">
+        Read this company’s saved chats{status.analysis_from ? ` from ${status.analysis_from}` : ' in the analysis window'} again and update buyer requests, listings and matches.
+      </p>
+    </div>
+  );
 }
