@@ -5,6 +5,17 @@ from db import connect, ensure_schema
 from tenant import workspace_scope
 from ingest import process_import
 from integration import process_next_export
+from worker_memory import release_unused_memory
+
+
+def run_import_job(job_id):
+    try:
+        process_import(job_id)
+    except Exception as exc:
+        print(f"Import {job_id} failed: {exc}", flush=True)
+    # Outside the exception handler: its traceback can retain the full payload.
+    # Import status, commits and workspace scope have already been finalized.
+    release_unused_memory()
 
 
 def claim_job():
@@ -95,10 +106,7 @@ if __name__ == "__main__":
             continue
         job_id = claim_job()
         if job_id:
-            try:
-                process_import(job_id)
-            except Exception as exc:
-                print(f"Import {job_id} failed: {exc}", flush=True)
+            run_import_job(job_id)
         elif process_next_export():
             continue
         else:
