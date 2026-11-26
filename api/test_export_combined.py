@@ -282,6 +282,12 @@ class CombinedExportTests(V4Case):
         pages = PdfReader(io.BytesIO(pdf)).pages
         texts = [page.extract_text() for page in pages]
         self.assertEqual(len(pages), plan['totals']['pages'] + plan['totals']['covers'])
+        stamps = []
+        for text in texts:
+            stamp = re.search(r'Dibuat: \d{2} [A-Za-z]{3} \d{4}\s+\d{2} : \d{2} WIB', text)
+            self.assertIsNotNone(stamp)
+            stamps.append(stamp.group())
+        self.assertEqual(len(set(stamps)), 1)
         andi = next(i for i, g in enumerate(plan['groups']) if g['key'] == '~ Andi')
         start = sum(g['pages'] + g['covers'] for g in plan['groups'][:andi])
         person = plan['groups'][andi]

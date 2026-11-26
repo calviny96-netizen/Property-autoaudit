@@ -387,9 +387,19 @@ class RunTests(JevCase):
 
     def test_history_skips_reviewed_pairs_across_models_and_directions(self):
         self.seed()
-        self.add_key()
+        self.call(self.admin, '/ai/keys', 'POST', {'label': 'Test', 'api_key': SECRET}, owner=self.user, status=201)
         windows = dict(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
-        self.start(**windows)
+        run = self.start(**windows)
+        results = self.call(self.boss, f"/ai/review-runs/{run['id']}/results")
+        items = {item['id']: item for group in results['groups'] for item in group['items']}
+        from test_v4_features import BUYER_HOUSE, LISTING_HOUSE_A, LISTING_HOUSE_B
+        for direction in ('buyer', 'property'):
+            item = next(i for i in items.values() if i['direction'] == direction and i['buyer_text'] == BUYER_HOUSE)
+            original = self.call(self.boss, f"/ai/pair-history/{item['id']}/messages")
+            self.assertEqual(original['buyer'], BUYER_HOUSE)
+            self.assertIn(original['listing'], (LISTING_HOUSE_A, LISTING_HOUSE_B))
+            self.assertNotEqual(original['listing'], item['listing_text'])
+            self.assertTrue(item['source_updated_at'] and item['target_updated_at'])
         for phase in ('pending', 'done'):
             for direction in ('buyer', 'property'):
                 estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST',
@@ -406,6 +416,7 @@ class RunTests(JevCase):
             pairs = self.call(self.boss, '/ai/pair-history?' + urlencode({'group': group['owner']}))['rows']
             self.assertTrue(pairs)
             self.assertEqual(len(pairs), len({(row['buyer'], row['listing']) for row in pairs}))
+            self.assertTrue(all(row['run_id'] == run['id'] and row['id'] in items for row in pairs))
             example = pairs[0]
             filters = {'group': group['owner'], 'decision': example['decision'], 'level': example['engine_status']}
             filtered = self.call(self.boss, '/ai/pair-history?' + urlencode(filters))['rows']
@@ -425,8 +436,8 @@ class RunTests(JevCase):
 
     def test_override_and_export_only_approved_pairs_per_person(self):
         self.seed()
-        self.add_key()
-        run = self.start()
+        self.call(self.admin, '/ai/keys', 'POST', {'label': 'Test', 'api_key': SECRET}, owner=self.user, status=201)
+        run = self.start(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
         self.work()
         results = self.call(self.boss, f"/ai/review-runs/{run['id']}/results")
         items = [i for g in results['groups'] for i in g['items']]

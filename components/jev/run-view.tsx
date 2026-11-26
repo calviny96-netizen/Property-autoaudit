@@ -31,7 +31,7 @@ function countFor(run: JevRun, filter: Filter) {
 }
 
 /** One review run: progress, cost, Jev's verdicts per sender / sales contact, overrides and the Jev-approved export. */
-export function RunView({ runId, onBack }: { runId: string; onBack: () => void }) {
+export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?: number; onBack: () => void }) {
   const api = useApi();
   const { user } = useSession();
   const technical = user.role === 'admin';
@@ -98,7 +98,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
 
   return (
     <div className="space-y-6">
-      <PageHeader back={{ label: 'All AI Reviews', onPress: onBack }} title="AI Review"
+      <PageHeader back={{ label: reviewId ? 'Matching history' : 'All AI Reviews', onPress: onBack }} title="AI Review"
         description={run ? `${run.model_label} · started ${dateTime(run.created_at)}${run.created_by_name ? ` by ${run.created_by_name}` : ''}` : undefined}
         actions={run && (
           <>
@@ -176,7 +176,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
             <EmptyState compact title={active ? 'Jev is still working' : 'Nothing here'} description={active ? 'Answers appear here as AI Reviews the pairs.' : 'No pair has this result.'} />
           )}
           {results.data?.groups.map((group, index) => (
-            <GroupSection key={`${filter}:${group.key}`} group={group} defaultOpen={index === 0} active={active} onUpdated={updated} />
+            <GroupSection key={`${filter}:${group.key}`} group={group} reviewId={reviewId} defaultOpen={!reviewId && index === 0} active={active} onUpdated={updated} />
           ))}
         </section>
       )}
@@ -194,9 +194,10 @@ function Stat({ label, value, hint, tone }: { label: string; value: string; hint
   );
 }
 
-function GroupSection({ group, defaultOpen, active, onUpdated }: { group: JevResultGroup; defaultOpen: boolean; active: boolean; onUpdated: (item: JevReview) => void }) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [shown, setShown] = useState(ITEMS_STEP);
+function GroupSection({ group, defaultOpen, active, onUpdated, reviewId }: { group: JevResultGroup; reviewId?: number; defaultOpen: boolean; active: boolean; onUpdated: (item: JevReview) => void }) {
+  const targetIndex = group.items.findIndex(item => item.id === reviewId);
+  const [open, setOpen] = useState(defaultOpen || targetIndex >= 0);
+  const [shown, setShown] = useState(Math.max(ITEMS_STEP, targetIndex + 1));
   // Counted here (not taken from the server) so an override shows up at once.
   const counts = useMemo(() => {
     const result: JevResultGroup['counts'] = { recommend: 0, reject: 0, unsure: 0, failed: 0, pending: 0 };
@@ -221,7 +222,7 @@ function GroupSection({ group, defaultOpen, active, onUpdated }: { group: JevRes
             {(['recommend', 'reject', 'unsure'] as const).map((decision) => `${number(counts[decision])} ${DECISION_LABELS[decision].toLowerCase()}`).join(' · ')}
             {counts.failed ? ` · ${number(counts.failed)} failed` : ''}{counts.pending ? ` · ${number(counts.pending)} ${active ? 'waiting' : 'not reviewed'}` : ''}
           </p>
-          {group.items.slice(0, shown).map((item) => <ReviewCard key={item.id} item={item} active={active} onUpdated={onUpdated} />)}
+          {group.items.slice(0, shown).map((item) => <ReviewCard key={item.id} item={item} focused={item.id === reviewId} active={active} onUpdated={onUpdated} />)}
           {group.items.length > shown && <Button variant="secondary" fullWidth onPress={() => setShown((value) => value + ITEMS_STEP)}>Show {number(Math.min(ITEMS_STEP, group.items.length - shown))} more</Button>}
         </div>
       )}
@@ -238,7 +239,7 @@ function Highlighted({ text, phrases }: { text: string; phrases?: string[] }) {
   );
 }
 
-function ReviewCard({ item, active, onUpdated }: { item: JevReview; active: boolean; onUpdated: (item: JevReview) => void }) {
+function ReviewCard({ item, active, onUpdated, focused }: { item: JevReview; focused: boolean; active: boolean; onUpdated: (item: JevReview) => void }) {
   const api = useApi();
   const [busy, setBusy] = useState<JevDecision | 'reset' | ''>('');
   const sourceKind = item.direction === 'buyer' ? 'buyer' : 'property';
@@ -246,6 +247,13 @@ function ReviewCard({ item, active, onUpdated }: { item: JevReview; active: bool
   const buyerPhrases = item.direction === 'buyer' ? item.evidence.source : item.evidence.target;
   const listingPhrases = item.direction === 'buyer' ? item.evidence.target : item.evidence.source;
   const done = item.status === 'done';
+  const card = useRef<HTMLElement>(null);
+  const [expanded, setExpanded] = useState(focused);
+  const messages = useData((signal) => api.get<{ buyer: string | null; listing: string | null }>(
+    `/ai/pair-history/${item.id}/messages`, signal), [item.id], expanded);
+  useEffect(() => {
+    if (focused) card.current?.focus();
+  }, [focused]);
 
   async function override(decision: JevDecision | null) {
     setBusy(decision ?? 'reset');
@@ -257,7 +265,7 @@ function ReviewCard({ item, active, onUpdated }: { item: JevReview; active: bool
   }
 
   return (
-    <article className="rounded-2xl border border-border bg-surface p-4 shadow-card">
+    <article ref={card} tabIndex={-1} className="scroll-mt-20 rounded-2xl border border-border bg-surface p-4 shadow-card">
       <div className="flex flex-wrap items-center gap-2">
         <DecisionBadge decision={item.effective_decision} status={item.status} pendingLabel={active ? 'Waiting' : 'Not reviewed'} />
         {done && item.confidence !== null && <span className="text-sm text-muted">Confidence <strong className="font-semibold text-foreground tabular-nums">{percent(item.confidence)}</strong></span>}
@@ -267,9 +275,13 @@ function ReviewCard({ item, active, onUpdated }: { item: JevReview; active: bool
       </div>
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
         <span className="text-caption font-semibold text-muted">{DIRECTION_TITLES[item.direction]}</span>
-        <IdChip id={item.source_public_id ?? undefined} kind={sourceKind} />
+        <div className="grid justify-items-start gap-1"><IdChip id={item.source_public_id ?? undefined} kind={sourceKind} />
+          <span className="text-caption text-muted">Last updated · {dateTime(item.source_updated_at)}</span>
+        </div>
         <ArrowRight className="size-4 text-muted" aria-hidden="true" />
-        <IdChip id={item.target_public_id ?? undefined} kind={targetKind} />
+        <div className="grid justify-items-start gap-1"><IdChip id={item.target_public_id ?? undefined} kind={targetKind} />
+          <span className="text-caption text-muted">Last updated · {dateTime(item.target_updated_at)}</span>
+        </div>
       </div>
       {!!item.reasons.length && (
         <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-foreground/90" lang="id" aria-label="Jev's reasons">
@@ -282,13 +294,20 @@ function ReviewCard({ item, active, onUpdated }: { item: JevReview; active: bool
         </ul>
       )}
       {item.error && <p className="mt-2 text-caption break-words text-danger">{item.error}</p>}
-      <details className="mt-3 rounded-xl border border-border">
+      <details open={expanded} onToggle={e => setExpanded(e.currentTarget.open)} className="mt-3 rounded-xl border border-border">
         <summary className="xm-summary flex min-h-10 cursor-pointer items-center px-3 text-sm font-semibold">Messages and the rules’ reasons</summary>
         <div className="space-y-4 border-t border-separator p-3">
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="min-w-0"><p className="mb-1 text-caption font-semibold text-muted">Buyer request</p><Highlighted text={item.buyer_text} phrases={buyerPhrases} /></div>
-            <div className="min-w-0"><p className="mb-1 text-caption font-semibold text-muted">Property listing</p><Highlighted text={item.listing_text} phrases={listingPhrases} /></div>
-          </div>
+          <ErrorNotice message={messages.error} onRetry={messages.reload} />
+          {messages.loading && !messages.data ? <SkeletonList rows={2} /> : <div className="grid gap-4 md:grid-cols-2">
+            {(['buyer', 'listing'] as const).map(side => {
+              const original = messages.data?.[side];
+              return <div key={side} className="min-w-0 break-words">
+                <p className="mb-1 text-caption font-semibold text-muted">{side === 'buyer' ? 'Buyer request' : 'Property listing'}</p>
+                {!original && <p className="text-caption text-muted">Saved review excerpt</p>}
+                <Highlighted text={original || item[side === 'buyer' ? 'buyer_text' : 'listing_text']} phrases={side === 'buyer' ? buyerPhrases : listingPhrases} />
+              </div>;
+            })}
+          </div>}
           <div>
             <p className="mb-1 text-caption font-semibold text-muted">Matching rules: {item.engine_status}{item.engine_score !== null ? ` (score ${number(item.engine_score)})` : ''}</p>
             <ReasonList reasons={item.engine_explanation} limit={8} />

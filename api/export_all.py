@@ -17,6 +17,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from collections import Counter
@@ -250,7 +251,11 @@ def plan(filters: Filters, request: Request):
                       for group in group_stats(conn, eligible, params, group_by, chosen, filters.group_keys)]
     sweep()
     totals = {key: sum(group[key] for group in groups) for key in (*COUNTS, 'covers')}
-    return {'token': uuid.uuid4(), 'group_by': group_by, 'combined': filters.combined, 'groups': groups, 'totals': totals,
+    token = uuid.uuid4()
+    target = folder(token)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / 'started').touch()
+    return {'token': token, 'group_by': group_by, 'combined': filters.combined, 'groups': groups, 'totals': totals,
             'max_pages': MAX_PAGES}
 
 
@@ -304,8 +309,13 @@ def part(payload: Part, request: Request):
     if pages:
         target = folder(payload.token)
         target.mkdir(parents=True, exist_ok=True)
+        marker = target / 'started'
+        # Parts created from a plan issued before an upgrade may lack the timestamp.
+        with marker.open('ab'):
+            pass
+        generated_at = datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc)
         pdf = build_report(pairs, payload.direction, section=section, cover=cover, first_pair=payload.first_pair,
-                           combined=payload.combined, company_name=company_name)
+                           combined=payload.combined, company_name=company_name, generated_at=generated_at)
         name = SECTION_FILES[payload.direction] if payload.combined else ''
         (target / f'{payload.index:05d}-{name}{payload.offset:08d}.pdf').write_bytes(pdf)
         if payload.offset == 0 and stats:
@@ -500,7 +510,7 @@ def section_counts(items):
             'pages': len(items)}
 
 
-def person_pdf_parts(person, group_by, company_name):
+def person_pdf_parts(person, group_by, company_name, generated_at=None):
     """The person's sections as in "Export both directions": a coloured cover per direction, "No. N" across both."""
     from report import build_report
     section = pdf_title(group_by, person)
@@ -512,7 +522,7 @@ def person_pdf_parts(person, group_by, company_name):
                  'kind': 'Nomor telepon' if group_by != 'sender' else 'Pengirim', 'direction': direction,
                  'combined': True, 'part': index, 'parts': len(present), 'phone': person['phone']}
         parts.append(BytesIO(build_report([(source, target) for source, target, _ in items], direction, section=section, cover=cover,
-                                          first_pair=number, combined=True, company_name=company_name)))
+                                          first_pair=number, combined=True, company_name=company_name, generated_at=generated_at)))
         number += len(items)
     return parts
 
@@ -532,7 +542,8 @@ def export_selection(payload: Selection):
 def people_file(people, group_by, company_name, output, base):
     """``selection_people`` as one PDF per person in a ZIP (``grouped``) or one PDF, each person from page 1.
     Also used by the Jev-approved export (ai_review.py)."""
-    files = [person_pdf_parts(person, group_by, company_name) for person in people]
+    generated_at = datetime.now(timezone.utc)
+    files = [person_pdf_parts(person, group_by, company_name, generated_at) for person in people]
     if output == 'single':
         content, _ = merge_pdf_parts(*files)
         media_type, filename = 'application/pdf', base + '.pdf'

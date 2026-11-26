@@ -570,6 +570,7 @@ export type JevReview = {
   id: number; position: number; direction: Direction; source_entity_id: string | null; target_entity_id: string | null;
   buyer_entity_id: string | null; listing_entity_id: string | null; source_public_id: string | null; target_public_id: string | null;
   group_key: string; group_title: string | null; engine_status: Temperature; engine_score: number | null; engine_explanation: string[];
+  source_updated_at: string | null; target_updated_at: string | null;
   buyer_text: string; listing_text: string; status: 'pending' | 'done' | 'failed'; cached: boolean;
   decision: JevDecision | null; effective_decision: JevDecision | null; confidence: number | null; reasons: string[];
   evidence: { source?: string[]; target?: string[] }; issues: string[]; tokens_in: number | null; tokens_out: number | null;

@@ -944,7 +944,25 @@ RESULT_FIELDS = '''a.id,a.position,a.direction,a.source_entity_id,a.target_entit
   a.source_public_id,a.target_public_id,a.group_key,a.group_title,a.engine_status,a.engine_score,a.engine_explanation,
   a.buyer_text,a.listing_text,a.status,a.cached,a.decision,a.confidence,a.reasons,a.evidence,a.issues,a.tokens_in,a.tokens_out,
   a.cost,a.cost_estimated,a.error,a.override_decision,a.override_at,coalesce(nullif(u.display_name,''),u.email) override_by_name,
-  coalesce(a.override_decision,a.decision) effective_decision,a.model,a.reviewed_at,a.probabilities'''
+  coalesce(a.override_decision,a.decision) effective_decision,a.model,a.reviewed_at,a.probabilities,
+  coalesce(sg.last_seen_at,sr.sent_at,(SELECT max(g.last_seen_at) FROM xm.document_groups g
+    WHERE g.entity_id=a.source_entity_id AND g.company_id=a.company_id)) source_updated_at,
+  coalesce(tg.last_seen_at,tr.sent_at,(SELECT max(g.last_seen_at) FROM xm.document_groups g
+    WHERE g.entity_id=a.target_entity_id AND g.company_id=a.company_id)) target_updated_at'''
+
+REVIEW_DOCUMENTS = '''FROM xm.ai_reviews a
+  LEFT JOIN xm.documents s ON s.id=a.source_document_id AND s.company_id=a.company_id
+  LEFT JOIN xm.raw_messages sr ON sr.id=s.raw_message_id AND sr.company_id=a.company_id
+  LEFT JOIN xm.documents t ON t.id=a.target_document_id AND t.company_id=a.company_id
+  LEFT JOIN xm.raw_messages tr ON tr.id=t.raw_message_id AND tr.company_id=a.company_id'''
+
+RESULT_FROM = REVIEW_DOCUMENTS + '''
+  LEFT JOIN xm.users u ON u.id=a.override_by
+  LEFT JOIN xm.document_group_members sm ON sm.document_id=s.id AND sm.company_id=a.company_id
+  LEFT JOIN xm.document_groups sg ON sg.group_id=sm.group_id AND sg.company_id=a.company_id
+  LEFT JOIN xm.document_group_members tm ON tm.document_id=t.id AND tm.company_id=a.company_id
+  LEFT JOIN xm.document_groups tg ON tg.group_id=tm.group_id AND tg.company_id=a.company_id'''
+
 
 
 def _result(row):
@@ -965,7 +983,7 @@ def run_results(run_id: uuid.UUID, decision: Literal['all', 'recommend', 'reject
         elif decision in ('failed', 'pending'):
             clause = ' AND a.status=%s'
             params.append(decision)
-        rows = conn.execute(f'''SELECT {RESULT_FIELDS} FROM xm.ai_reviews a LEFT JOIN xm.users u ON u.id=a.override_by
+        rows = conn.execute(f'''SELECT {RESULT_FIELDS} {RESULT_FROM}
           WHERE a.run_id=%s AND a.company_id=current_setting('xm.workspace_id'){clause} ORDER BY a.position''', params).fetchall()
     groups = {}
     for row in rows:
@@ -1000,7 +1018,7 @@ def override_review(review_id: int, payload: Override, request: Request):
           (payload.decision, user['id'] if payload.decision else None, payload.decision, row['run_id'], review_id,
            row['buyer_entity_id'], row['listing_entity_id'])).fetchall()
         conn.commit()
-        result = conn.execute(f'''SELECT {RESULT_FIELDS} FROM xm.ai_reviews a LEFT JOIN xm.users u ON u.id=a.override_by
+        result = conn.execute(f'''SELECT {RESULT_FIELDS} {RESULT_FROM}
           WHERE a.id=%s''', (review_id,)).fetchone()
     return {**_result(result), 'also_updated': [item['id'] for item in changed if item['id'] != review_id]}
 
@@ -1361,7 +1379,7 @@ def pair_history(group: str | None = None, offset: int = 0,
           JOIN xm.raw_messages r ON r.id=d.raw_message_id {join}
         ) """
         if group is not None:
-            rows = conn.execute(cte + """SELECT page.*,a.buyer_text,a.listing_text FROM (SELECT * FROM (
+            rows = conn.execute(cte + """SELECT page.*,a.run_id,a.buyer_text,a.listing_text FROM (SELECT * FROM (
                 SELECT DISTINCT ON (buyer,listing)
                   CASE WHEN kind='buyer' THEN code ELSE other_code END AS buyer,
                   CASE WHEN kind='buyer' THEN other_code ELSE code END AS listing, decision,engine_status,reviewed_at,id
@@ -1391,15 +1409,11 @@ def pair_history(group: str | None = None, offset: int = 0,
 @router.get('/pair-history/{review_id}/messages')
 def pair_history_messages(review_id: int):
     with connect() as conn:
-        row = conn.execute("""SELECT
+        row = conn.execute(f"""SELECT
             CASE WHEN a.direction='buyer' THEN sr.raw_text ELSE tr.raw_text END AS buyer,
             CASE WHEN a.direction='buyer' THEN tr.raw_text ELSE sr.raw_text END AS listing
-          FROM xm.ai_reviews a
-          LEFT JOIN xm.documents s ON s.id=a.source_document_id AND s.company_id=a.company_id
-          LEFT JOIN xm.raw_messages sr ON sr.id=s.raw_message_id AND sr.company_id=a.company_id
-          LEFT JOIN xm.documents t ON t.id=a.target_document_id AND t.company_id=a.company_id
-          LEFT JOIN xm.raw_messages tr ON tr.id=t.raw_message_id AND tr.company_id=a.company_id
-          WHERE a.id=%s AND a.company_id=current_setting('xm.workspace_id') AND a.status='done'""",
+          {REVIEW_DOCUMENTS}
+          WHERE a.id=%s AND a.company_id=current_setting('xm.workspace_id')""",
           (review_id,)).fetchone()
     if row is None:
         raise HTTPException(404, 'Review not found.')

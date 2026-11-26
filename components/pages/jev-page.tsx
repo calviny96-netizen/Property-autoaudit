@@ -21,8 +21,9 @@ export default function JevPage({ params, navigate }: { params?: URLSearchParams
   const open = navigate ?? go;
   const { company } = useCompany();
   const runId = params?.get(ROUTE_PARAMS.run) ?? '';
+  const reviewId = Number(params?.get('review')) || undefined;
   if (!company?.permissions.jev_review) return <Notice>Only company admins can use AI Review.</Notice>;
-  if (params?.get('view') === 'history') return <PairHistory back={() => open(ROUTES.jev)} />;
+  if (params?.get('view') === 'history') return <PairHistory onDetail={(run, review) => open(ROUTES.jev, { run, review: String(review) })} back={() => open(ROUTES.jev)} />;
   const archive = params?.get('view') === 'reviews';
   const page = Math.max(1, Math.min(1000000, Number.parseInt(params?.get('page') ?? '1', 10) || 1));
   const openPage = (next: number) => open(ROUTES.jev, { view: 'reviews', page: String(next) });
@@ -31,7 +32,8 @@ export default function JevPage({ params, navigate }: { params?: URLSearchParams
     <ReviewList key={page} page={page} archive onPage={openPage}
       onOpenRun={id => open(ROUTES.jev, { view: 'reviews', page: String(page), [ROUTE_PARAMS.run]: id })} />
   </div>;
-  if (runId) return <RunView key={runId} runId={runId} onBack={() => archive ? openPage(page) : open(ROUTES.jev)} />;
+  if (runId) return <RunView key={`${runId}:${reviewId ?? ''}`} runId={runId} reviewId={reviewId}
+    onBack={() => archive ? openPage(page) : open(ROUTES.jev, reviewId ? { view: 'history' } : {})} />;
   return <Overview onPage={openPage} onHistory={() => open(ROUTES.jev, { view: 'history' })} onOpenRun={(id) => open(ROUTES.jev, { [ROUTE_PARAMS.run]: id })} onOpenKeys={() => open(ROUTES.settings, { [ROUTE_PARAMS.tab]: 'ai' })} />;
 }
 

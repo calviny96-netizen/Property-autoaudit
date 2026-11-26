@@ -744,6 +744,11 @@ def _logo_path():
     return logo if logo.exists() else Path(__file__).resolve().parent.parent / 'public/brand-auto-audit.png'
 
 
+def draw_export_time(pdf, right, top, generated):
+    pdf.drawRightString(right, top, generated.strftime('Dibuat: %d %b %Y'))
+    pdf.drawRightString(right, top - 12, generated.strftime('%H : %M WIB'))
+
+
 def draw_cover(pdf, cover, logo, generated):
     """First page of a section in the export of every match: whose matches follow, and how many."""
     if cover.get('combined'):
@@ -753,7 +758,7 @@ def draw_cover(pdf, cover, logo, generated):
     pdf.drawImage(logo, MARGIN, PAGE_HEIGHT - 77, width=170, height=69, mask='auto', preserveAspectRatio=True)
     pdf.setFont('Helvetica', 10)
     pdf.setFillColor(HexColor('#53617b'))
-    pdf.drawRightString(right, PAGE_HEIGHT - 35, 'Dibuat: ' + generated)
+    draw_export_time(pdf, right, PAGE_HEIGHT - 28, generated)
     pdf.setStrokeColor(HexColor('#dbe3ef'))
     pdf.line(MARGIN, PAGE_HEIGHT - 85, right, PAGE_HEIGHT - 85)
     pdf.setFont('Helvetica', 14)
@@ -790,7 +795,7 @@ def draw_section_cover(pdf, cover, logo, generated):
     pdf.drawImage(logo, MARGIN + 12, PAGE_HEIGHT - 95, width=170, height=69, mask='auto', preserveAspectRatio=True)
     pdf.setFont('Helvetica', 10)
     pdf.setFillColor(HexColor('#53617b'))
-    pdf.drawRightString(right - 16, PAGE_HEIGHT - 55, 'Dibuat: ' + generated)
+    draw_export_time(pdf, right - 16, PAGE_HEIGHT - 49, generated)
     pdf.setFillColor(HexColor(style['muted']))
     pdf.setFont('Helvetica-Bold', 13)
     pdf.drawString(MARGIN, PAGE_HEIGHT - 175, f"BAGIAN {cover.get('part', 1)} DARI {cover.get('parts', 1)}", charSpace=1.5)
@@ -845,7 +850,7 @@ def draw_section_cover(pdf, cover, logo, generated):
 
 
 # ---------------------------------------------------------------- pages
-def build_report(pairs, direction, section=None, cover=None, first_pair=1, combined=False, company_name=None):
+def build_report(pairs, direction, section=None, cover=None, first_pair=1, combined=False, company_name=None, generated_at=None):
     """One page per pair. With ``section`` the pages belong to one person (sender or sales contact) inside a larger
     export: the header names that person, each pair page carries its number ("No. N", from ``first_pair``), and the
     footer page numbers are added when the parts are merged (see stamp_page_numbers). ``combined``: the export holds
@@ -853,9 +858,7 @@ def build_report(pairs, direction, section=None, cover=None, first_pair=1, combi
     output = BytesIO()
     pdf = canvas.Canvas(output, pagesize=A4)
     pdf.setTitle('Property Matchmaker')
-    months = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember']
-    now = datetime.now(ZoneInfo('Asia/Jakarta'))
-    generated = f'{now.day:02d} {months[now.month-1]} {now.year}'
+    generated = (generated_at or datetime.now(ZoneInfo('Asia/Jakarta'))).astimezone(ZoneInfo('Asia/Jakarta'))
     logo = ImageReader(str(_logo_path()))  # decoded once, not once per page
     right = PAGE_WIDTH - MARGIN
     labels = ['Buyer request','Property listing'] if direction == 'buyer' else ['Property listing','Buyer request']
@@ -867,7 +870,7 @@ def build_report(pairs, direction, section=None, cover=None, first_pair=1, combi
                       width=170, height=69, mask='auto', preserveAspectRatio=True)
         pdf.setFont('Helvetica', 10)
         pdf.setFillColor(HexColor('#53617b'))
-        pdf.drawRightString(right, PAGE_HEIGHT - 35, 'Dibuat: ' + generated)
+        draw_export_time(pdf, right, PAGE_HEIGHT - 28, generated)
         pdf.drawRightString(right, PAGE_HEIGHT - 55, section if section is not None else f'Pilihan {index} / {len(pairs)}')
         if combined:
             style = SECTION_STYLES[direction]

@@ -10,9 +10,10 @@ import { dateTime } from '@/lib/format';
 import type { Temperature } from '@/lib/types';
 
 type Group = { owner: string; name: string; phone: string; buyers: number; listings: number };
-type Pair = { id: number; buyer: string; listing: string; decision: string; reviewed_at: string; engine_status: Temperature | null; buyer_text: string; listing_text: string };
+type OpenDetail = (run: string, review: number) => void;
+type Pair = { run_id: string; id: number; buyer: string; listing: string; decision: string; reviewed_at: string; engine_status: Temperature | null; buyer_text: string; listing_text: string };
 
-export function PairHistory({ back }: { back: () => void }) {
+export function PairHistory({ back, onDetail }: { back: () => void; onDetail: OpenDetail }) {
   const api = useApi();
   const groups = useData((signal) => api.get<{ group_by: string; groups: Group[] }>('/ai/pair-history', signal), []);
   const [selected, select] = useState<Group | null>(null);
@@ -43,14 +44,14 @@ export function PairHistory({ back }: { back: () => void }) {
             <div><Drawer.Heading>{selected?.name || '-'}</Drawer.Heading><p className="text-sm text-muted">{selected?.phone || '-'}</p></div>
             <Button isIconOnly variant="ghost" aria-label="Close history" onPress={() => select(null)}><X /></Button>
           </Drawer.Header>
-          <Drawer.Body>{selected && <PairDetails key={selected.owner} group={selected} />}</Drawer.Body>
+          <Drawer.Body>{selected && <PairDetails key={selected.owner} group={selected} onDetail={onDetail} />}</Drawer.Body>
         </Drawer.Dialog>
       </Drawer.Content>
     </Drawer.Backdrop>
   </div>;
 }
 
-function PairDetails({ group }: { group: Group }) {
+function PairDetails({ group, onDetail }: { group: Group; onDetail: OpenDetail }) {
   const api = useApi();
   const [offset, setOffset] = useState(0);
   const [decision, setDecision] = useState('all');
@@ -77,7 +78,7 @@ function PairDetails({ group }: { group: Group }) {
     {!result.loading && !result.error && result.data?.rows.length === 0 && <p>No pairs match these filters.</p>}
     <ErrorNotice message={result.error} onRetry={result.reload} />
     {result.loading ? <SkeletonList rows={2} /> : !result.error && result.data?.rows.map(row =>
-      <HistoryPair key={row.id} row={row} />)}
+      <HistoryPair key={row.id} row={row} onDetail={onDetail} />)}
     <div className="flex gap-2">
       {offset > 0 && <Button variant="secondary" onPress={() => setOffset(offset - 50)}>Previous</Button>}
       {result.data?.has_more && <Button variant="secondary" isDisabled={result.loading} onPress={() => setOffset(offset + 50)}>Next</Button>}
@@ -85,7 +86,7 @@ function PairDetails({ group }: { group: Group }) {
   </div>;
 }
 
-function HistoryPair({ row }: { row: Pair }) {
+function HistoryPair({ row, onDetail }: { row: Pair; onDetail: OpenDetail }) {
   const api = useApi();
   const [open, setOpen] = useState(false);
   const messages = useData((signal) => api.get<{ buyer: string | null; listing: string | null }>(
@@ -104,8 +105,11 @@ function HistoryPair({ row }: { row: Pair }) {
         {open ? 'Hide full messages' : 'Read full messages'} <ChevronDown className={open ? 'size-4 rotate-180' : 'size-4'} />
       </span>
     </button>
+    <div className="flex items-center justify-between gap-2 px-4 pb-3">
+      <span className="text-caption text-muted">Reviewed {dateTime(row.reviewed_at)}</span>
+      <Button size="sm" variant="secondary" onPress={() => onDetail(row.run_id, row.id)}>Detail <ArrowUpRight className="size-4" /></Button>
+    </div>
     {open && <div className="space-y-3 border-t border-border p-4">
-      <p className="text-caption text-muted">{dateTime(row.reviewed_at)}</p>
       <ErrorNotice message={messages.error} onRetry={messages.reload} />
       {messages.loading && !messages.data && <SkeletonList rows={2} />}
       {messages.data && (['buyer', 'listing'] as const).map(side =>
