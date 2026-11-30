@@ -89,9 +89,9 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
       const blob = await api.file(`/dashboard/export.pdf?${periodQuery}`);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = url; link.download = 'laporan-dashboard.pdf'; link.click();
+      link.href = url; link.download = 'laporan-dashboard.pdf'; document.body.appendChild(link); link.click(); link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      toast.success('PDF downloaded');
+      toast.success('PDF download started');
     } catch (reason) {
       toast.danger(errorMessage(reason, 'The PDF could not be created. Please try again.'));
     } finally { setExporting(false); }
@@ -125,12 +125,18 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
         actions={(
           <>
             <Button variant="secondary" isPending={refreshingStats || loading} isDisabled={!company} onPress={refreshStatistics}><RefreshCw className="size-4" aria-hidden="true" />Refresh statistics</Button>
-            <Button variant="secondary" isPending={exporting} isDisabled={!company} onPress={exportPdf}><FileDown className="size-4" aria-hidden="true" />Export PDF</Button>
+            <Button variant="secondary" isPending={exporting} isDisabled={!company} onPress={exportPdf}><FileDown className="size-4" aria-hidden="true" />{exporting ? 'Preparing PDF…' : 'Export PDF'}</Button>
             <Button variant={canUpload ? 'secondary' : 'primary'} onPress={() => navigate?.(ROUTES.match)}><Target className="size-4" aria-hidden="true" />Start matching</Button>
             {canUpload && <Button onPress={() => navigate?.(ROUTES.upload)}><UploadCloud className="size-4" aria-hidden="true" />Upload chat</Button>}
           </>
         )}
       />
+      {exporting && (
+        <div role="status" className="space-y-1 text-sm text-muted-foreground">
+          <p>Preparing your dashboard report. The download will start automatically.</p>
+          <progress aria-label="Preparing dashboard PDF" className="w-full accent-primary" />
+        </div>
+      )}
 
       <p className="text-caption text-muted">Statistics are saved daily. Use Refresh statistics to recalculate.{stats?.statistics_updated_at ? ` Last updated: ${new Date(stats.statistics_updated_at).toLocaleString('en-GB', { timeZone: 'Asia/Jakarta' })} WIB.` : ''}</p>
       <Panel bodyClassName="space-y-3">

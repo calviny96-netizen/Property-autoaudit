@@ -2,8 +2,7 @@
 
 The figures come from ``dashboard.compute_overview``; the two listing sections (active listings per
 sales, posting-date analysis) are read here. Charts are drawn straight on the canvas so every bar
-and point carries its value. Page numbers ("Hal. N dari M") come from a second pass, the first one
-only counts pages.
+and point carries its value. Page numbers ("Hal. N dari M") are filled after layout.
 """
 import math
 from collections import Counter, defaultdict
@@ -19,7 +18,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
 
-from dashboard import compute_overview, resolve_period
+from dashboard import overview, resolve_period
 from db import connect
 from matching_scope import document_scope_filter
 from report import latin, _logo_path
@@ -244,9 +243,7 @@ def ready_listings_by_sales(conn, group_by):
                    d.primary_category, d.categories, d.locations, d.land_area_min, d.land_area_max, d.building_area_min,
                    d.building_area_max, d.price_min, d.price_max, d.price_basis, d.rent_price_min, d.rent_price_max,
                    d.rent_price_basis, d.transaction_type, d.normalized_text, r.raw_text, r.sent_at,
-                   (SELECT max(r2.sent_at) FROM xm.document_group_members gm
-                      JOIN xm.documents d2 ON d2.id = gm.document_id JOIN xm.raw_messages r2 ON r2.id = d2.raw_message_id
-                     WHERE gm.group_id = g.group_id AND d2.active) AS newest
+                   g.last_seen_at AS newest
             FROM xm.document_groups g {grouped_listing_documents(group_by)}
             JOIN xm.raw_messages r ON r.id=d.raw_message_id{group_join}
             LEFT JOIN xm.entities e ON e.entity_id = d.entity_id
@@ -283,9 +280,14 @@ def clip(text, font, size, width):
     text = latin(text)
     if text_width(text, font, size) <= width:
         return text
-    while text and text_width(text + '…', font, size) > width:
-        text = text[:-1]
-    return text + '…'
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if text_width(text[:mid] + '…', font, size) <= width:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + '…'
 
 
 def wrap(text, font, size, width, max_lines=2):
@@ -303,7 +305,7 @@ def wrap(text, font, size, width, max_lines=2):
         lines.append(line)
     if len(lines) == max_lines and (' '.join(lines) != ' '.join(words)):
         lines[-1] = clip(lines[-1] + ' ' + ' '.join(words[len(' '.join(lines).split()):]), font, size, width)
-    return lines or ['']
+    return [clip(line, font, size, width) for line in lines] or ['']
 
 
 class Doc:
@@ -338,7 +340,10 @@ class Doc:
         pdf.line(MARGIN, PAGE_HEIGHT - 85, right, PAGE_HEIGHT - 85)
         pdf.setFont('Helvetica', 8.5)
         pdf.drawString(MARGIN, FOOTER_Y, 'Auto Audit · Laporan Dashboard')
-        pdf.drawRightString(right, FOOTER_Y, f'Hal. {self.page} dari {self.total}' if self.total else f'Hal. {self.page}')
+        pdf.saveState()
+        pdf.translate(right, FOOTER_Y)
+        pdf.doForm(f'footer-{self.page}')
+        pdf.restoreState()
         self.y = CONTENT_TOP
 
     def need(self, height):
@@ -354,7 +359,7 @@ class Doc:
         self.pdf.setStrokeColor(HexColor(PRIMARY))
         self.pdf.setLineWidth(2)
         self.pdf.line(MARGIN, self.y - 7, MARGIN + 36, self.y - 7)
-        self.y -= 16
+        self.y -= 25
         if caption:
             self.caption(caption)
 
@@ -386,6 +391,12 @@ class Doc:
         self.y -= 32
 
     def finish(self):
+        for page in range(1, self.page + 1):
+            self.pdf.beginForm(f'footer-{page}')
+            self.pdf.setFillColor(HexColor(MUTED))
+            self.pdf.setFont('Helvetica', 8.5)
+            self.pdf.drawRightString(0, 0, f'Hal. {page} dari {self.page}')
+            self.pdf.endForm()
         self.pdf.save()
         return self.page
 
@@ -471,8 +482,8 @@ def stacked_bars(doc, labels, series, unit):
             pdf.setFont('Helvetica-Bold', 7.5)
             pdf.drawCentredString(x + bar_w / 2, y + 3, number(total))
     x_labels(pdf, left, bottom + 16, slot, labels)
-    legend(pdf, left, bottom - 2, [(name, color) for name, _, color in series])
-    doc.y = bottom - 14
+    legend(pdf, left, bottom - 9, [(name, color) for name, _, color in series])
+    doc.y = bottom - 23
 
 
 def line_chart(doc, labels, values, color, unit):
@@ -498,7 +509,7 @@ def line_chart(doc, labels, values, color, unit):
         pdf.setFillColor(HexColor(NAVY))
         pdf.drawCentredString(x, y + 4.5, number(values[index]))
     x_labels(pdf, left, bottom + 16, slot, labels)
-    doc.y = bottom - 14
+    doc.y = bottom - 23
 
 
 def horizontal_bars(doc, rows, series, unit, label_width=140, row_height=None, legend_items=None):
@@ -610,7 +621,7 @@ def table(doc, columns, rows, font_size=8.5, zebra=True):
     for index, row in enumerate(rows):
         cells = [cell if isinstance(cell, list) else [cell] for cell in row]
         lines = max(len(cell) for cell in cells)
-        row_h = line_h * lines + 4
+        row_h = line_h * lines + 9
         if doc.y - row_h < CONTENT_BOTTOM:
             doc.new_page()
             header()
@@ -624,7 +635,7 @@ def table(doc, columns, rows, font_size=8.5, zebra=True):
                 text = clip(line[2:] if bold else line, 'Helvetica-Bold' if bold else 'Helvetica', font_size, width - 12)
                 pdf.setFont('Helvetica-Bold' if bold else 'Helvetica', font_size)
                 pdf.setFillColor(HexColor(INK))
-                y = doc.y - line_h * (line_no + 1) + 1
+                y = doc.y - line_h * (line_no + 1) - 1
                 if align == 'right':
                     pdf.drawRightString(x + width - 6, y, text)
                 else:
@@ -640,7 +651,7 @@ def table(doc, columns, rows, font_size=8.5, zebra=True):
 def kpi_cards(doc, cards):
     """Four rounded cards: value, label, split line and the change against the previous period."""
     pdf = doc.pdf
-    gap, height = 10, 74
+    gap, height = 10, 92
     width = (CONTENT_WIDTH - gap * (len(cards) - 1)) / len(cards)
     doc.need(height + 8)
     top = doc.y
@@ -662,8 +673,9 @@ def kpi_cards(doc, cards):
         pdf.setFillColor(HexColor(INK))
         y = top - 51
         if card.get('detail'):
-            pdf.drawString(x + 12, y, clip(card['detail'], 'Helvetica', 7.5, width - 20))
-            y -= 11
+            for line in wrap(card['detail'], 'Helvetica', 7.5, width - 24):
+                pdf.drawString(x + 12, y, line)
+                y -= 10
         change = card.get('change', 'none')
         if change == 'none':
             pdf.setFillColor(HexColor(MUTED))
@@ -682,7 +694,7 @@ def kpi_cards(doc, cards):
                     path.moveTo(x + 12, y + 5.5); path.lineTo(x + 18, y + 5.5); path.lineTo(x + 15, y)
                 path.close()
                 pdf.drawPath(path, fill=1, stroke=0)
-            pdf.drawString(x + 21, y, f'{abs(change):g} % vs periode sebelumnya'.replace('.', ','))
+            pdf.drawString(x + 21, y, f'{abs(change):g} % vs periode lalu'.replace('.', ','))
     doc.y = top - height - 10
 
 
@@ -863,11 +875,10 @@ def build_dashboard_pdf(data, sales, company_name, generated=None, today=None, t
 
 
 def render(data, sales, company_name, today=None):
-    """Two passes: the first counts the pages, the second prints "Hal. N dari M"."""
+    """Render once and fill footer forms when the final page count is known."""
     now = datetime.now(WIB)
     generated = f'{pretty_day(now.date())} {now:%H:%M} WIB'
-    _, pages = build_dashboard_pdf(data, sales, company_name, generated, today)
-    content, _ = build_dashboard_pdf(data, sales, company_name, generated, today, total=pages)
+    content, _ = build_dashboard_pdf(data, sales, company_name, generated, today)
     return content
 
 
@@ -879,7 +890,7 @@ def safe_name(text):
 def export_pdf(period: Literal['week', 'last_week', 'month', 'last_month', 'last30', 'custom'] = 'last_week',
                date_from: str = '', date_to: str = ''):
     info = resolve_period(period, date_from, date_to)
-    data = compute_overview(period, date_from, date_to)
+    data = overview(period, date_from, date_to)
     with connect() as conn:
         from company import company_row
         company = company_row(conn)
