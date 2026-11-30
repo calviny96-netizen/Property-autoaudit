@@ -11,6 +11,27 @@ LISTING_CITRALAND = 'Dijual rumah\nLokasi: Citraland\nLT 100\nHarga 2 M'
 LOCATION_CL = {'term': 'CL', 'canonical': 'citraland', 'kind': 'location', 'parent': 'surabaya barat', 'note': 'Agent shorthand'}
 
 
+class GlossaryCsvTests(unittest.TestCase):
+    def test_example_previews_all_three_entry_types(self):
+        from glossary_routes import EXAMPLE_CSV, glossary_csv_preview
+        preview = glossary_csv_preview('glossary-example.csv', EXAMPLE_CSV)
+        self.assertEqual([row['kind'] for row in preview['entries']], ['synonym', 'location', 'category'])
+        self.assertEqual(preview['invalid'], 0)
+
+    def test_preview_preserves_quoted_values_and_reports_skipped_rows(self):
+        from glossary_routes import glossary_csv_preview
+        csv = ('word;meaning;type;inside area;note\r\n'
+               'CL;citraland;tempat;surabaya barat;"quoted ""value""; second line\r\ncontinues"\r\n'
+               'cl;duplicate;place;;\r\n'
+               'kost;Commercial building;kategori;;\r\n'
+               'wrong;invented category;category;;\r\n')
+        preview = glossary_csv_preview('words.csv', csv)
+        self.assertEqual(preview['duplicates'], 1)
+        self.assertEqual(preview['invalidLines'], [5])
+        self.assertEqual(preview['entries'][0]['note'], 'quoted "value"; second line\r\ncontinues')
+        self.assertEqual(preview['entries'][1]['canonical'], 'commercial_building')
+
+
 class GlossaryRoutesTests(ServerTestCase):
     def setUp(self):
         super().setUp()

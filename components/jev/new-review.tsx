@@ -11,7 +11,7 @@ import { PromptPicker } from '@/components/jev/prompt-picker';
 import { ModelPicker } from '@/components/jev/model-picker';
 import { errorMessage, readResponse } from '@/lib/api';
 import { countLabel, number } from '@/lib/format';
-import { usd } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 import type { AiKey, AiModels, ExportPlan, JevDirections, JevEstimate, JevRun, JevScope, MatchStatus, Temperature } from '@/lib/types';
 import { useData, useDebounced } from '@/lib/use-data';
 import { cn } from '@/lib/utils';
@@ -268,6 +268,7 @@ function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, pic
 function EstimateBox({ progress, estimate, loading, error, onRetry, empty, unit, technical }: {
   progress: number; estimate?: JevEstimate; loading: boolean; error: string; onRetry: () => void; empty: boolean; unit: [string, string]; technical: boolean;
 }) {
+  const { usd } = useUsdPricing();
   if (empty) return <Notice status="warning">Select at least one {unit[0]}, or select all.</Notice>;
   if (loading) return (
     <div className="space-y-2 rounded-2xl border border-accent/20 bg-accent/5 p-4 text-sm text-accent">

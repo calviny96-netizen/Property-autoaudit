@@ -8,10 +8,12 @@ from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html, get_swagger_ui_oauth2_redirect_html
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from db import connect, ensure_schema
 from tenant import workspace_id, workspace_scope
@@ -21,19 +23,43 @@ from parser import parse_message
 from qdrant import ensure_collection
 from qdrant import query as qdrant_query
 from qdrant import status as qdrant_status
-from access import PUBLIC_PATHS, SESSION_PATHS, allowed, denial_message
+from access import PUBLIC_PATHS, SESSION_PATHS, allowed, denial_message, mcp_allowed
 import activity
 from auth import current_user, router as auth_router, seed_admin
 from integration import authenticate as integration_authenticate, is_export_path, is_import_path, router as integration_router
 from internal_api import authenticate as internal_authenticate
 from entities import GROUP_KEY, migrate_v4
 from runtime_cache import daily_snapshot
-from matching_scope import document_scope_filter, history_scope_filter
+from matching_scope import document_scope_filter, history_scope_filter, match_pair_scope
+from ai_review_external import router as ai_review_external_router
 import ownership
+from property_mcp import handle_mcp, mcp_file_response, mcp_origin_allowed
+from property_mcp_auth import authenticate as authenticate_mcp, router as mcp_auth_router
+from ui_preferences import router as ui_preferences_router
 
 
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "/data/uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+DOCS_PATHS = {'/docs', '/docs/oauth2-redirect', '/redoc', '/openapi.json'}
+DOCS_HEADERS = {'Cache-Control': 'private, no-store', 'Vary': 'Cookie', 'X-Robots-Tag': 'noindex, nofollow'}
+API_DESCRIPTION = """API Property AutoAudit. Dokumentasi ini memerlukan sesi login superadmin platform.
+
+### AI Review dan MCP
+
+- `GET /matches?limit=200` mengambil pasangan buyer–listing dengan skor engine tertinggi dalam bentuk JSON.
+  Nama tool MCP untuk operasi ini adalah `property_get_matches`.
+- `GET /ai/review-runs/{run_id}/results` membaca hasil AI Review dalam bentuk JSON.
+- `PUT /ai/reviews/{review_id}/override` menyimpan keputusan untuk AI Review yang sudah selesai.
+- `POST /ai/external-batches` mengambil hingga 200 kandidat sesuai peringkat skor engine dan membuat snapshot
+  dengan `batch_id` serta `pair_id` stabil. Unduh snapshot sebagai file JSON melalui
+  `GET /ai/external-batches/{batch_id}/download`.
+- `POST /ai/external-batches/{batch_id}/results` menerima satu JSON berisi seluruh kandidat batch.
+  Setiap item menyertakan `pair_id`, `decision` (`recommend`, `reject`, atau `unsure`),
+  `confidence` (0–1), dan `reasons`. Hasil masuk ke riwayat AI Review sebagai review eksternal.
+  Pengiriman ulang hasil yang sama menggunakan run yang sama. Skor asli engine tetap tersedia.
+- Client MCP terhubung ke `/api/mcp` melalui HTTP, login memakai akun Property, lalu menemukan tool yang
+  diizinkan melalui `tools/list`. Operasi mengikuti role, grant fitur, dan company pengguna.
+"""
 
 
 class BuyerBatchRequest(BaseModel):
@@ -53,7 +79,8 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Property Auto Audit API", version="4.0.0", lifespan=lifespan)
+app = FastAPI(title="Property Auto Audit API", version="4.0.0", description=API_DESCRIPTION, lifespan=lifespan,
+              docs_url=None, redoc_url=None, servers=[{'url': './'}])
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:9004", "http://localhost:9004"],
@@ -66,6 +93,22 @@ app.add_middleware(
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     path = request.url.path.rstrip('/') or '/'
+    if path in DOCS_PATHS:
+        user = await run_in_threadpool(current_user, request)
+        if not user:
+            return JSONResponse({'detail': 'Sign in to Property AutoAudit and reopen the API documentation.'},
+                                status_code=401, headers=DOCS_HEADERS)
+        if user['role'] != 'admin' or user['is_locked'] or user.get('must_change_password'):
+            return JSONResponse({'detail': 'Only an active platform superadmin can access API documentation.'},
+                                status_code=403, headers=DOCS_HEADERS)
+        response = await call_next(request)
+        response.headers.update(DOCS_HEADERS)
+        return response
+    if path == '/mcp' or path.startswith(('/mcp/', '/.well-known/oauth-')):
+        # The MCP transport and OAuth routes have their own authentication.
+        return await call_next(request)
+    # Set only by MCP's in-process ASGI dispatcher. There is no matching HTTP header.
+    mcp_dispatch = getattr(request.state, 'xm_mcp_dispatch', False)
     scheme, _, bearer = request.headers.get('Authorization', '').partition(' ')
     if scheme.lower() == 'bearer' and bearer.startswith('xm_internal_'):
         try:
@@ -78,7 +121,7 @@ async def require_login(request: Request, call_next):
             response.headers['Cache-Control'] = 'private, no-store'
             response.headers['Vary'] = 'Authorization, X-XM-Company-Id'
             return response
-    if is_export_path(path) or is_import_path(path):
+    if not mcp_dispatch and (is_export_path(path) or is_import_path(path)):
         try:
             key = integration_authenticate(request)
         except HTTPException as exc:
@@ -105,7 +148,8 @@ async def require_login(request: Request, call_next):
                             'rejected': 'Your company registration was not approved.'}
                 return JSONResponse({'detail': messages.get(company_status, 'Your company is not active.'),
                                      'code': f'company_{company_status}'}, status_code=403)
-        if not allowed(user, request.method, path):
+        can_call = mcp_allowed if mcp_dispatch else allowed
+        if not can_call(user, request.method, path):
             return JSONResponse({'detail': denial_message(request.method, path)}, status_code=403)
         request.state.xm_user = user
         target_id = request.headers.get('X-XM-User-Id')
@@ -143,9 +187,11 @@ async def require_login(request: Request, call_next):
             response.headers['Cache-Control'] = 'private, no-store'
             response.headers['Vary'] = 'Cookie, X-XM-User-Id, X-XM-Company-Id'
         if request.method not in ('GET', 'HEAD', 'OPTIONS') and response.status_code < 400:
-            action = activity.action_for(request.method, path)
+            action = activity.action_for(request.method, path) or ('write' if mcp_dispatch else None)
             if action:
-                detail = {'acting_for': owner['workspace_id']} if owner is not user else None
+                detail = {'acting_for': owner['workspace_id']} if owner is not user else {}
+                if mcp_dispatch:
+                    detail['source'] = 'mcp'
                 activity.log(action, company_id=owner['workspace_id'], user=user, method=request.method, path=path,
                              status=response.status_code, detail=detail, duration_ms=int((time.monotonic() - started) * 1000),
                              ip=request.headers.get('X-Real-IP') or (request.client.host if request.client else None))
@@ -155,6 +201,41 @@ async def require_login(request: Request, call_next):
 
 app.include_router(auth_router)
 app.include_router(integration_router)
+app.include_router(ui_preferences_router)
+app.include_router(mcp_auth_router)
+app.include_router(ai_review_external_router)
+
+
+@app.get('/docs', include_in_schema=False)
+def api_docs():
+    return get_swagger_ui_html(openapi_url='./openapi.json', title=f'{app.title} - Swagger UI',
+                               swagger_ui_parameters={'validatorUrl': None})
+
+
+@app.get('/docs/oauth2-redirect', include_in_schema=False)
+def api_docs_oauth_redirect():
+    return get_swagger_ui_oauth2_redirect_html()
+
+
+@app.get('/redoc', include_in_schema=False)
+def api_redoc():
+    return get_redoc_html(openapi_url='./openapi.json', title=f'{app.title} - ReDoc', with_google_fonts=False)
+
+
+def require_mcp_user(request: Request):
+    if not mcp_origin_allowed(request):
+        raise HTTPException(403, 'Invalid Origin.')
+    return authenticate_mcp(request)
+
+
+@app.api_route('/mcp', methods=['POST', 'GET', 'DELETE'], include_in_schema=False)
+async def property_mcp(request: Request, principal: dict = Depends(require_mcp_user)):
+    return await handle_mcp(request, principal)
+
+
+@app.get('/mcp/files/{file_id}', include_in_schema=False)
+def property_mcp_file(request: Request, file_id: str, principal: dict = Depends(require_mcp_user)):
+    return mcp_file_response(request, principal, file_id)
 
 
 @app.get("/health")
@@ -346,18 +427,9 @@ def documents(document_type: str | None = None, limit: int = 50, offset: int = 0
         return conn.execute(query, params).fetchall()
 
 
-def match_pair_scope(conn):
-    """Legacy pair APIs have no direction, so require an owned side of each pair."""
-    clause, params = document_scope_filter(conn)
-    if not clause or clause == ' AND false':
-        return clause, params
-    owned = '''SELECT d.id FROM xm.documents d JOIN xm.raw_messages r ON r.id=d.raw_message_id
-      WHERE d.company_id=current_setting('xm.workspace_id') AND d.active ''' + clause
-    return f' AND (m.buyer_request_id IN ({owned}) OR m.property_listing_id IN ({owned}))', params * 2
-
-
 @app.get("/matches")
 def matches(limit: int = 50):
+    """Return up to 200 active buyer–listing pairs as JSON, ordered by descending engine score."""
     with connect() as conn:
         scope_sql, scope_params = match_pair_scope(conn)
         return conn.execute(

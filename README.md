@@ -97,3 +97,14 @@ PDF layout regressions: install `api/requirements-test.txt` and run `python3 -m 
 - [Panduan API administratif](docs/API_ADMINISTRATIF.md): login as company, upload, custom matching, watchlist, ZIP/PDF, AI Review.
 - [Seluruh endpoint](docs/API_ENDPOINTS.md) dan [OpenAPI untuk Postman](docs/openapi.json).
 - [Backup database terenkripsi](database/README.md): data aplikasi dan indeks, beserta cara pemulihan. Kunci tidak disimpan di Git.
+
+## Property MCP
+
+Server MCP tersedia di `/api/mcp` setelah URL dan client OAuth dikonfigurasi.
+Login memakai akun Property yang sama dengan web. Tool mengikuti role, akses
+fitur, dan company akun pada saat dipanggil. Lihat [cara menyiapkan dan memakai
+MCP](docs/MCP_COVERAGE.md#setup-dan-pemakaian).
+
+Katalog API runtime tersedia di `/api/docs` setelah superadmin platform login.
+Bagian AI Review mencakup cara mengunduh batch kandidat JSON dan memasukkan
+hasil review eksternal melalui REST atau tool MCP.

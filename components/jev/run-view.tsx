@@ -9,7 +9,8 @@ import {
 import { DecisionBadge } from '@/components/jev/jev-badge';
 import { errorMessage } from '@/lib/api';
 import { countLabel, dateTime, number, prettyRange, todayWib } from '@/lib/format';
-import { DECISION_LABELS, DECISION_STYLES, DECISION_SYMBOLS, RUN_STATUS_COLORS, RUN_STATUS_LABELS, highlightPieces, isActiveRun, percent, usd } from '@/lib/jev';
+import { DECISION_LABELS, DECISION_STYLES, DECISION_SYMBOLS, RUN_STATUS_COLORS, RUN_STATUS_LABELS, highlightPieces, isActiveRun, percent } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 import type { Direction, JevDecision, JevResultGroup, JevResults, JevReview, JevRun } from '@/lib/types';
 import { useData } from '@/lib/use-data';
 import { cn } from '@/lib/utils';
@@ -32,6 +33,7 @@ function countFor(run: JevRun, filter: Filter) {
 
 /** One review run: progress, cost, Jev's verdicts per sender / sales contact, overrides and the Jev-approved export. */
 export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?: number; onBack: () => void }) {
+  const { usd } = useUsdPricing();
   const api = useApi();
   const { user } = useSession();
   const technical = user.role === 'admin';
@@ -76,7 +78,8 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
       const blob = await api.file(`/ai/review-runs/${runId}/export?output=${output}`);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = url; link.download = `Jev-Approved-${todayWib()}.${output === 'grouped' ? 'zip' : 'pdf'}`; link.click();
+      const filename = run?.model === 'external' ? 'External-Review-Approved' : 'Jev-Approved';
+      link.href = url; link.download = `${filename}-${todayWib()}.${output === 'grouped' ? 'zip' : 'pdf'}`; link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       toast.success(output === 'grouped' ? 'ZIP with one PDF per person downloaded' : 'PDF downloaded');
     } catch (reason) { toast.danger(errorMessage(reason, 'The export could not be created.')); } finally { setExporting(''); }
@@ -92,6 +95,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
   }
 
   const fraction = run && run.total ? (run.done + run.failed) / run.total : 0;
+  const external = run?.model === 'external';
   const payload = run?.payload ?? {};
   const statuses = (payload.statuses ?? []).map((status) => status[0].toUpperCase() + status.slice(1)).join(', ');
   const dates = (from?: string, to?: string) => (from || to ? prettyRange(from ?? '', to ?? '') : 'All dates');
@@ -104,7 +108,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
           <>
             {active && <Button variant="danger-soft" isPending={cancelling} onPress={cancel}><Ban className="size-4" aria-hidden="true" />Cancel review</Button>}
             <Button isDisabled={!run.recommend || !!exporting} isPending={exporting === 'grouped'} onPress={() => void exportApproved('grouped')}>
-              <FileArchive className="size-4" aria-hidden="true" />Export Jev-approved
+              <FileArchive className="size-4" aria-hidden="true" />{external ? 'Export recommended pairs' : 'Export Jev-approved'}
             </Button>
             <Button variant="secondary" isDisabled={!run.recommend || !!exporting} isPending={exporting === 'single'} onPress={() => void exportApproved('single')}>
               <FileText className="size-4" aria-hidden="true" />One PDF
@@ -133,33 +137,35 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
               <Stat label="? Unsure" value={number(run.unsure)} tone="text-warning" />
               <Stat label="Failed" value={number(run.failed)} />
               <Stat label={active ? 'Waiting' : 'Not reviewed'} value={number(run.pending)} />
-              {technical ? <Stat label={run.cost_estimated ? 'Cost (part estimated)' : 'Cost'} value={usd(run.cost, technical)} hint={`${number(run.tokens_in + run.tokens_out)} tokens`} /> : <Stat label="AI Review credits" value={String(payload.credits_charged ?? 0)} hint="1 credit per manual run" />}
+              {external ? <Stat label="AI Review credits" value="0" /> : technical
+                ? <Stat label={run.cost_estimated ? 'Cost (part estimated)' : 'Cost'} value={usd(run.cost, technical)} hint={`${number(run.tokens_in + run.tokens_out)} tokens`} />
+                : <Stat label="AI Review credits" value={String(payload.credits_charged ?? 0)} hint="1 credit per manual run" />}
             </div>
             <Collapsible title="What was reviewed" description={`${countLabel(run.total, 'pair')} · ${number(run.cached)} reused answers`}>
               <DetailList columns={2} items={[
                 { label: 'Model', value: <span>{run.model_label} <span className="font-mono text-caption text-muted">{run.model}</span></span> },
-                ...(technical ? [{ label: 'API key', value: run.key_label ? `${run.key_label} ${run.key_masked ?? ''}` : 'Deleted' }] : []),
+                ...(technical && !external ? [{ label: 'API key', value: run.key_label ? `${run.key_label} ${run.key_masked ?? ''}` : 'Deleted' }] : []),
                 { label: 'Directions', value: payload.directions === 'both' ? 'Both directions' : DIRECTION_TITLES[(payload.directions ?? 'buyer') as Direction] },
                 { label: 'Pair statuses', value: statuses },
-                { label: 'Source', value: payload.source === 'recent' ? 'Recent Match' : 'Match' },
+                { label: 'Source', value: external ? 'External JSON import' : payload.source === 'recent' ? 'Recent Match' : 'Match' },
                 ...(payload.source === 'recent' ? [{ label: 'New matches found', value: dates(payload.found_from, payload.found_to) }] : [
                   { label: 'Buyers posted', value: dates(payload.buyer_date_from, payload.buyer_date_to) },
                   { label: 'Listings posted', value: dates(payload.listing_date_from, payload.listing_date_to) },
                 ]),
                 { label: 'People', value: payload.group_keys ? countLabel(payload.group_keys.length, 'selected person', 'selected people') : 'Everyone' },
-                { label: 'Prompt version', value: run.prompt_version },
+                ...(!external ? [{ label: 'Prompt version', value: run.prompt_version }] : []),
               ]} />
             </Collapsible>
-            <Collapsible title="Prompt used" description="Instructions saved when this review started.">
+            {!external && <Collapsible title="Prompt used" description="Instructions saved when this review started.">
               {technical && <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs">{run.prompt_version.startsWith('jev-d') ? (payload.decision_questions ? JSON.stringify(payload.decision_questions, null, 2) : 'Standard prompt snapshot unavailable for this older run.') : payload.system_prompt ?? 'Standard prompt snapshot unavailable for this older run.'}</pre>}
               <p className="mt-3 whitespace-pre-wrap break-words text-sm">{payload.custom_prompt || 'Standard instructions; no additional custom prompt.'}</p>
-            </Collapsible>
+            </Collapsible>}
           </div>
         </Panel>
       )}
 
       {run && (
-        <section aria-label="Jev's results" className="space-y-4">
+        <section aria-label={external ? 'External review results' : "Jev's results"} className="space-y-4">
           <fieldset aria-label="Show" className="xm-scroll-x -mx-4 flex min-w-0 gap-2 border-0 px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
             {FILTERS.map((item) => {
               const on = filter === item.id;

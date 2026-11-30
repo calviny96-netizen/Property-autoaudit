@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Accordion, Button, Label, SearchField, Switch, ToggleButton, ToggleButtonGroup, toast, useOverlayState } from '@heroui/react';
 import { ArrowLeft, Building2, Download, ListChecks, MousePointerClick, RotateCcw, SearchX, Trash2, UsersRound, X } from 'lucide-react';
 import {
@@ -33,8 +33,6 @@ const DEFAULT_TEMPS: MatchFilter[] = ['hot', 'warm', 'custom'];
 const ALL_TEMPS: MatchFilter[] = ['hot', 'warm', 'custom', 'unmatched'];
 /** Raw group key of messages without a WhatsApp author (see api/workspace_cache.py). */
 const NO_SENDER = 'Tanpa nama pengirim';
-/** Custom is new: a saved status choice from before it existed gets it once; after that the person's choice stands. */
-const CUSTOM_ADDED_KEY = 'xm.match.custom-added';
 
 const presets = () => periodPresets(['all', 'today', 'yesterday', 'today_yesterday', 'last_3_days', 'last_7_days', 'last_14_days', 'week', 'month', 'last_month', 'last_1_month', 'last_3_months']);
 
@@ -47,21 +45,6 @@ const EMPTY_MARKERS: Record<Direction, Record<string, number>> = { buyer: {}, pr
 
 const periodText = (period: Period) => (period.preset !== 'custom' && PRESET_LABELS[period.preset as PresetId]) || prettyRange(period.from, period.to);
 
-// Decided once per page load (repeated preference loads agree); a manual status change ends it.
-let addCustom: boolean | undefined;
-function withCustom(statuses: MatchFilter[]): MatchFilter[] {
-  if (addCustom === undefined) {
-    let seen = false;
-    try {
-      seen = window.localStorage.getItem(CUSTOM_ADDED_KEY) === '1';
-      window.localStorage.setItem(CUSTOM_ADDED_KEY, '1');
-    } catch { /* storage blocked: Custom is simply included */ }
-    addCustom = !seen;
-  }
-  if (!addCustom || statuses.includes('custom') || !statuses.includes('warm')) return statuses;
-  return MATCH_STATUSES.filter((status) => status === 'custom' || statuses.includes(status));
-}
-
 export default function MatchPage({ params, navigate }: { params?: URLSearchParams; navigate?: Navigate }) {
   const api = useApi();
   const { company } = useCompany();
@@ -69,6 +52,8 @@ export default function MatchPage({ params, navigate }: { params?: URLSearchPara
   const { target: managed } = useManage();
   // Ticked pairs outlive the list below (it remounts on every filter change) and the page itself.
   const basket = useSelectionBasket(`xm.match.basket:${user.id}:${managed?.userId ?? user.workspace_id ?? user.id}`);
+  const { loaded: basketLoaded, customHintSeen, markCustomHintSeen } = basket;
+  const addCustom = useRef<boolean | undefined>(undefined);
   const hasCompany = !!company;
   const scopeKey = JSON.stringify([company?.matching_mode, company?.search_terms, company?.tracked_phones]);
   const linkId = params?.get(ROUTE_PARAMS.id) ?? '';
@@ -97,14 +82,27 @@ export default function MatchPage({ params, navigate }: { params?: URLSearchPara
   // Phones only: the filters fold into a one-line summary so the list is close to the top.
   const [filtersOpen, setFiltersOpen] = useState(false);
 
-  // Remember the last direction and the status choice per person.
+  const applyStatusPreference = useEffectEvent((saved: MatchFilter[]) => {
+    addCustom.current ??= !customHintSeen;
+    const temps = addCustom.current && saved.includes('warm')
+      ? MATCH_STATUSES.filter((status) => status === 'custom' || saved.includes(status))
+      : saved;
+    if (!customHintSeen && basket.ready) void markCustomHintSeen();
+    setFilters((current) => ({ ...current, temps }));
+  });
+
+  // Remember direction and match filters, and opt existing warm filters into Custom once.
   useEffect(() => {
-    void api.get<{ direction: Direction; statuses: MatchFilter[] }>('/preferences').then((prefs) => {
+    if (!basketLoaded) return;
+    const controller = new AbortController();
+    void api.get<{ direction: Direction; statuses: MatchFilter[] }>('/preferences', controller.signal).then((prefs) => {
+      if (controller.signal.aborted) return;
       if (!urlDirection && (prefs.direction === 'buyer' || prefs.direction === 'property')) setDirection(prefs.direction);
       const saved = (prefs.statuses ?? []).filter((status) => ALL_TEMPS.includes(status));
-      if (saved.length && !fromLink) setFilters((current) => ({ ...current, temps: withCustom(saved) }));
-    }).catch(() => {}).finally(() => setPrefsReady(true));
-  }, [api, urlDirection, fromLink]);
+      if (saved.length && !fromLink) applyStatusPreference(saved);
+    }).catch(() => {}).finally(() => { if (!controller.signal.aborted) setPrefsReady(true); });
+    return () => controller.abort();
+  }, [api, basketLoaded, fromLink, urlDirection]);
   useEffect(() => {
     if (!prefsReady || fromLink) return;
     const timer = window.setTimeout(() => { void api.put('/preferences', { direction, statuses: filters.temps.length ? filters.temps : DEFAULT_TEMPS }).catch(() => {}); }, 500);
@@ -227,7 +225,7 @@ export default function MatchPage({ params, navigate }: { params?: URLSearchPara
           </div>
           <p className="-mt-2 text-caption text-muted">Both dates apply in either direction, including the matches and PDFs. “Last month” is the previous calendar month; “Past month” counts back from today.</p>
           <FilterGroup label="Show">
-            <StatusFilter value={filters.temps} onChange={(temps) => { addCustom = false; update({ temps }); }} />
+            <StatusFilter value={filters.temps} onChange={(temps) => { addCustom.current = false; update({ temps }); }} />
           </FilterGroup>
           <Collapsible title="More filters" description={direction === 'property' ? 'Stock status, ID, sales phone' : 'Stock status, ID'} defaultOpen={moreActive > 0}
             badge={moreActive > 0 ? <span className="rounded-full bg-accent-soft px-2 py-0.5 text-caption font-semibold text-accent-soft-foreground">{moreActive} active</span> : undefined}
@@ -330,17 +328,23 @@ function MatchWorkspace({ direction, base, useGroups, groupBy, enabled, temps, g
   const allPicked = keys.length > 0 && picked.length === keys.length;
 
   /** Ticks add to (or remove from) the selection kept across every buyer and listing, in both directions. */
-  function togglePair(target: Row | null) {
-    if (!group) return;
+  const basketDisabled = !basket.ready || basket.saving;
+  async function togglePair(target: Row | null) {
+    if (!group || basketDisabled) return;
     const key = keyFor(target ?? undefined);
-    if (basket.has(key)) { basket.remove([key]); return; }
-    if (basket.add([basketItem(direction, group.source, target)]).skipped) toast.danger(FULL_MESSAGE);
+    if (basket.has(key)) { await basket.remove([key]); return; }
+    const result = await basket.add([basketItem(direction, group.source, target)]);
+    if (result?.skipped) toast.danger(FULL_MESSAGE);
   }
-  function toggleAll() {
-    if (!group) return;
-    if (allPicked) { basket.remove(keys); return; }
-    const { added, skipped } = basket.add(visible.map((target) => basketItem(direction, group.source, target)));
-    if (skipped) toast.warning(added ? `Added ${countLabel(added, 'pair')}; ${number(skipped)} did not fit. ${FULL_MESSAGE}` : FULL_MESSAGE);
+  async function toggleAll() {
+    if (!group || basketDisabled) return;
+    if (allPicked) { await basket.remove(keys); return; }
+    const fresh = visible.map((target) => basketItem(direction, group.source, target)).filter((item) => !basket.has(basket.keyOf(item)));
+    const result = await basket.add(fresh.slice(0, BASKET_MAX));
+    if (result) {
+      const skipped = result.skipped + Math.max(0, fresh.length - BASKET_MAX);
+      if (skipped) toast.warning(result.added ? `Added ${countLabel(result.added, 'pair')}; ${number(skipped)} did not fit. ${FULL_MESSAGE}` : FULL_MESSAGE);
+    }
   }
 
   const sourceLabel = direction === 'buyer' ? 'buyer' : 'listing';
@@ -488,12 +492,12 @@ function MatchWorkspace({ direction, base, useGroups, groupBy, enabled, temps, g
                         {picked.length ? `${number(picked.length)} of these in your selection.` : 'Tick matches to add them to your PDF selection.'}
                         {' '}Ticks stay when you open another {sourceLabel} or switch direction.
                       </span>
-                      {keys.length > 1 && <Button size="sm" variant="tertiary" onPress={toggleAll}>{allPicked ? 'Untick all' : 'Tick all'}</Button>}
+                      {keys.length > 1 && <Button size="sm" variant="tertiary" isDisabled={basketDisabled} onPress={() => void toggleAll()}>{allPicked ? 'Untick all' : 'Tick all'}</Button>}
                     </div>
                   )}
                   {unmatched && temps.includes('unmatched') && (
                     <label className="grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 rounded-2xl border border-border bg-surface p-4 text-sm">
-                      <input type="checkbox" className="row-span-2 mt-0.5 size-5 shrink-0 accent-[var(--accent)]" checked={basket.has(keyFor())} onChange={() => togglePair(null)} />
+                      <input type="checkbox" className="row-span-2 mt-0.5 size-5 shrink-0 accent-[var(--accent)]" checked={basket.has(keyFor())} disabled={basketDisabled} onChange={() => void togglePair(null)} />
                       <span className="font-semibold text-foreground">No {targetLabel} passes the matching rules yet.</span>
                       <span className="text-muted">Tick to include this {sourceLabel} in the PDF anyway.</span>
                     </label>
@@ -507,7 +511,7 @@ function MatchWorkspace({ direction, base, useGroups, groupBy, enabled, temps, g
                   )}
                   {visible.map((target) => (
                     <RecommendationCard key={target.id} target={target} source={group.source} direction={direction}
-                      checked={basket.has(keyFor(target))} onCheck={() => togglePair(target)}
+                      checked={basket.has(keyFor(target))} checkDisabled={basketDisabled} onCheck={() => void togglePair(target)}
                       onStatus={(status) => changeTarget(target, status)}
                       extra={jevBadge(jev(target))} />
                   ))}

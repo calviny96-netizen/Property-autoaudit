@@ -153,12 +153,12 @@ function RegisterForm({ onLogin }: { onLogin: (user: User) => void }) {
   );
 }
 
-/** Sign-in and company registration: one white card on a dark page. */
+/** Sign-in and company registration share the same layout. */
 export function LoginScreen({ onLogin, offline }: { onLogin: (user: User) => void; offline?: boolean }) {
   const [mode, setMode] = useState<Mode>('signin');
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-[#111] px-4 py-8 sm:py-12">
-      <section className="w-full max-w-[26rem] rounded-2xl bg-white p-6 text-foreground shadow-[0_24px_60px_rgb(0_0_0/45%)] sm:p-8">
+    <main className="flex min-h-dvh items-center justify-center bg-white px-4 py-8 sm:py-12">
+      <section className="w-full max-w-[26rem] rounded-2xl border border-border bg-white p-6 text-foreground shadow-raised sm:p-8">
         <div className="mb-6 flex justify-center">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/brand-auto-audit.png" alt="Property Auto Audit" width={1024} height={418} className="h-12 w-auto" />

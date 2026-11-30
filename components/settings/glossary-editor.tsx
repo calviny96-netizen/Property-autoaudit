@@ -14,7 +14,7 @@ import { ArrowRight, Download, FileSpreadsheet, MapPin, Pencil, Plus, Repeat2, S
 import { Collapsible, EmptyState, ErrorNotice, Notice, Panel, SkeletonList } from '@/components/app/primitives';
 import { useSaveNotice, type ReprocessStatus } from '@/components/settings/reprocess-banner';
 import { errorMessage } from '@/lib/api';
-import { prepareGlossaryEntriesCsv, type GlossaryCsvPreview } from '@/lib/csv';
+import type { GlossaryCsvPreview } from '@/lib/csv';
 import { categoryLabel, countLabel, number, titleCase } from '@/lib/format';
 import { useData } from '@/lib/use-data';
 import type { GlossaryCategory, GlossaryDefault, GlossaryEntry, GlossaryKind, GlossaryResponse, GlossarySaveResponse, LocationAreasResponse } from '@/lib/types';
@@ -201,6 +201,7 @@ export type GlossaryState = ReturnType<typeof useGlossary>;
 /* ------------------------------------------------------------------ editor */
 
 export function GlossaryEditor({ state, canEdit }: { state: GlossaryState; canEdit: boolean }) {
+  const api = useApi();
   const [search, setSearch] = useState('');
   const [kind, setKind] = useState<KindFilter>('all');
   const [limit, setLimit] = useState(PAGE);
@@ -209,6 +210,8 @@ export function GlossaryEditor({ state, canEdit }: { state: GlossaryState; canEd
   const [problems, setProblems] = useState<Map<string, string>>(new Map());
   const [onlyProblems, setOnlyProblems] = useState(false);
   const [csv, setCsv] = useState<GlossaryCsvPreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [downloadingExample, setDownloadingExample] = useState(false);
   const csvDialog = useOverlayState();
   const file = useRef<HTMLInputElement>(null);
   const listId = useId();
@@ -266,11 +269,26 @@ export function GlossaryEditor({ state, canEdit }: { state: GlossaryState; canEd
     if (file.current) file.current.value = '';
     if (!chosen) return;
     if (chosen.size > 2_000_000) { toast.danger('The file is too large. Use a CSV file of at most 2 MB.'); return; }
+    setPreviewing(true);
     try {
-      const prepared = prepareGlossaryEntriesCsv(chosen.name, await chosen.text(), [...state.categoryKeys]);
+      const body = new FormData();
+      body.append('file', chosen);
+      const prepared = await api.form<GlossaryCsvPreview>('/glossary/entries/preview', body);
       if (!prepared.entries.length) { toast.danger('No usable rows found', { description: 'Use the columns: word, meaning, type, inside area, note.' }); return; }
       setCsv(prepared); csvDialog.open();
     } catch (reason) { toast.danger(errorMessage(reason, 'The file could not be read.')); }
+    finally { setPreviewing(false); }
+  }
+  async function downloadExample() {
+    setDownloadingExample(true);
+    try {
+      const blob = await api.file('/glossary/example.csv');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url; link.download = 'glossary-example.csv'; link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (reason) { toast.danger(errorMessage(reason, 'The example CSV could not be downloaded.')); }
+    finally { setDownloadingExample(false); }
   }
   function importCsv() {
     if (!csv) return;
@@ -297,8 +315,8 @@ export function GlossaryEditor({ state, canEdit }: { state: GlossaryState; canEd
           <div className="flex flex-wrap gap-2">
             <input ref={file} type="file" accept=".csv,.tsv,.txt,text/csv" className="sr-only" aria-label="Choose a glossary CSV file" onChange={(event) => void chooseCsv(event.target.files?.[0])} />
             <Button variant="secondary" isDisabled={busy || adding || !state.ready} onPress={() => { setAdding(true); setEditing(null); }}><Plus className="size-4" aria-hidden="true" />Add entry</Button>
-            <Button variant="tertiary" isDisabled={busy || !state.ready} onPress={() => file.current?.click()}><FileSpreadsheet className="size-4" aria-hidden="true" />Import CSV</Button>
-            <Button variant="tertiary" onPress={downloadExample}><Download className="size-4" aria-hidden="true" />Example CSV</Button>
+            <Button variant="tertiary" isPending={previewing} isDisabled={busy || !state.ready} onPress={() => file.current?.click()}><FileSpreadsheet className="size-4" aria-hidden="true" />Import CSV</Button>
+            <Button variant="tertiary" isPending={downloadingExample} onPress={downloadExample}><Download className="size-4" aria-hidden="true" />Example CSV</Button>
           </div>
         )}
         {!canEdit && <Notice status="accent">You can look up entries here. Only company admins can change the glossary.</Notice>}
@@ -398,7 +416,7 @@ export function GlossaryEditor({ state, canEdit }: { state: GlossaryState; canEd
             <Modal.CloseTrigger />
             <Modal.Header><Modal.Heading>Import glossary entries</Modal.Heading></Modal.Header>
             <Modal.Body className="space-y-4">
-              {csv && <CsvSummary csv={csv} existing={baseByTerm} />}
+              {csv && <CsvSummary csv={csv} existing={baseByTerm} onDownload={downloadExample} downloading={downloadingExample} />}
             </Modal.Body>
             <Modal.Footer>
               <Button slot="close" variant="tertiary">Cancel</Button>
@@ -571,16 +589,9 @@ function BuiltInEntries({ defaults, search }: { defaults: readonly GlossaryDefau
   );
 }
 
-const EXAMPLE_CSV = 'word,meaning,type,inside area,note\nrgcy,regency,synonym,,\ncl,citraland,location,surabaya barat,CitraLand estate\nkost,house,category,,Boarding houses count as houses\n';
-
-function downloadExample() {
-  const url = URL.createObjectURL(new Blob([EXAMPLE_CSV], { type: 'text/csv;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url; link.download = 'glossary-example.csv'; link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
-
-function CsvSummary({ csv, existing }: { csv: GlossaryCsvPreview; existing: ReadonlyMap<string, Row> }) {
+function CsvSummary({ csv, existing, onDownload, downloading }: {
+  csv: GlossaryCsvPreview; existing: ReadonlyMap<string, Row>; onDownload: () => void; downloading: boolean;
+}) {
   const replacing = csv.entries.filter((entry) => existing.has(normText(entry.term))).length;
   const preview = csv.entries.slice(0, 100);
   const skipped = csv.invalidLines.slice(0, 12).join(', ') + (csv.invalidLines.length > 12 ? ', …' : '');
@@ -614,7 +625,7 @@ function CsvSummary({ csv, existing }: { csv: GlossaryCsvPreview; existing: Read
       {csv.entries.length > preview.length && <p className="text-caption text-muted">Showing the first {number(preview.length)} rows.</p>}
       <HelpLine>
         Columns: word, meaning, type (synonym, location or category), inside area, note. Entries for a word you already have replace it. Nothing is saved until you press “Save glossary”.
-        {' '}<button type="button" onClick={downloadExample} className="inline-flex items-center gap-1 font-semibold text-accent hover:underline"><Download className="size-3.5" aria-hidden="true" />Example file</button>
+        {' '}<button type="button" onClick={onDownload} disabled={downloading} className="inline-flex items-center gap-1 font-semibold text-accent hover:underline"><Download className="size-3.5" aria-hidden="true" />Example file</button>
       </HelpLine>
     </>
   );

@@ -51,6 +51,10 @@ export default defineConfig(async () => {
       // In production nginx forwards /api to the Python service; do the same
       // while developing. Point XM_API_URL at a development API.
       proxy: {
+        '^/\\.well-known/(oauth-authorization-server|oauth-protected-resource(?:/api/mcp)?)$': {
+          target: process.env.XM_API_URL ?? 'http://127.0.0.1:8100',
+          changeOrigin: true,
+        },
         '/api': {
           target: process.env.XM_API_URL ?? 'http://127.0.0.1:8100',
           changeOrigin: true,

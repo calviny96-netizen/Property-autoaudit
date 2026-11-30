@@ -57,6 +57,12 @@ def required_feature(method: str, path: str):
         return 'team'
     if _under(path, '/ai'):
         return 'jev'
+    if _under(path, '/preferences/match'):
+        return 'match'
+    if _under(path, '/preferences/locations'):
+        return 'settings'
+    if path == '/preferences/ai-review' and safe:
+        return 'jev'
     if _under(path, '/imports'):
         return 'upload'
     if _under(path, '/matching-tracker'):
@@ -82,6 +88,8 @@ def required_feature(method: str, path: str):
 def required_role(method: str, path: str) -> str:
     """Lowest role that may call ``method path`` without a feature grant (kept for the older matrix)."""
     path = normalize(path)
+    if path == '/preferences/ai-review' and method.upper() not in SAFE_METHODS:
+        return 'admin'
     if path == '/admin' or path.startswith('/admin/'):
         return 'admin'
     if path == '/integration/keys' or path.startswith('/integration/keys/'):
@@ -116,6 +124,8 @@ def allowed(user, method: str, path: str) -> bool:
     inside its company; a member what its grants cover plus the shared reads and its own writes."""
     path = normalize(path)
     role = user.get('role')
+    if path == '/preferences/ai-review' and method.upper() not in SAFE_METHODS:
+        return role == 'admin'
     if path == '/admin' or path.startswith('/admin/'):
         return role == 'admin'
     if _under(path, '/ai/keys'):
@@ -130,6 +140,19 @@ def allowed(user, method: str, path: str) -> bool:
     if method.upper() in SAFE_METHODS:
         return True
     return (method.upper(), path) in MEMBER_WRITES
+
+
+def mcp_allowed(user, method: str, path: str) -> bool:
+    path = normalize(path)
+    if path == '/glossary/example.csv':
+        return allowed(user, 'PUT', '/glossary/entries')
+    if _under(path, '/integration/imports') or _under(path, '/imports'):
+        # The Upload screen is restricted to platform administrators.
+        return user['role'] == 'admin'
+    if _under(path, '/integration/exports'):
+        # Workflow jobs contain integration recipients and delivery history.
+        return role_allows(user['role'], 'company_admin')
+    return allowed(user, method, path)
 
 
 def denial_message(method: str, path: str) -> str:

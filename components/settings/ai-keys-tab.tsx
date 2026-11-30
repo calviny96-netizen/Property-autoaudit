@@ -10,7 +10,7 @@ import { useCompany } from '@/lib/session';
 import type { AiKey } from '@/lib/types';
 import { useData } from '@/lib/use-data';
 import { useApi } from '@/lib/workspace-context';
-import { setUsdIdrRate, usdIdrRate } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 
 /** Settings → AI keys (super admins): OpenRouter keys for AI Review. Keys are stored encrypted and never shown again. */
 export function AiKeysTab() {
@@ -130,18 +130,36 @@ function AiKeys() {
 }
 
 
-/** USD → IDR rate for showing Jev costs in rupiah. Stored in this browser only, never in the database. */
+/** USD to IDR display preference for this account. */
 function UsdRatePanel() {
-  const [value, setValue] = useState(() => String(usdIdrRate()));
-  const rate = Number(value.replace(/[^\d]/g, ''));
+  const { rate, ready, save } = useUsdPricing();
+  const [draft, setDraft] = useState<string>();
+  const [saving, setSaving] = useState(false);
+
+  async function commit() {
+    const amount = Number(draft ?? rate);
+    if (!Number.isFinite(amount) || amount < 0) {
+      toast.danger('Enter a valid exchange rate.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const next = await save(amount || null);
+      setDraft(undefined);
+      toast.success(`Rate saved: 1 USD = Rp ${next.toLocaleString('id-ID')}`);
+    } catch (reason) {
+      toast.danger(errorMessage(reason, 'The exchange rate could not be saved.'));
+    } finally { setSaving(false); }
+  }
+
   return (
-    <Panel title="Exchange rate for costs" description="OpenRouter bills in US dollars. Type today’s rate to also see every Jev cost in rupiah. Saved in this browser only.">
+    <Panel title="Exchange rate for costs" description="OpenRouter bills in US dollars. Set the exchange rate to show Jev costs in rupiah.">
       <div className="flex flex-wrap items-end gap-3">
-        <TextField className="w-56" value={value} onChange={setValue} inputMode="numeric">
+        <TextField className="w-56" value={draft ?? String(rate)} onChange={setDraft} inputMode="decimal" isDisabled={!ready || saving}>
           <Label>1 USD = Rp</Label>
           <Input placeholder="30000" />
         </TextField>
-        <Button variant="secondary" onPress={() => { setUsdIdrRate(rate || null); toast.success(`Rate saved: 1 USD = Rp ${(rate || 30000).toLocaleString('id-ID')}`); if (!rate) setValue('30000'); }}>Save rate</Button>
+        <Button variant="secondary" isDisabled={!ready} isPending={saving} onPress={() => void commit()}>Save rate</Button>
       </div>
     </Panel>
   );

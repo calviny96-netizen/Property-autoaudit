@@ -1,6 +1,5 @@
 """Accounts inside one company. A company admin manages members and other company admins and chooses
 which menus / features each member may open (``features``). The platform admin may do the same."""
-import hashlib
 import uuid
 from typing import Literal
 
@@ -10,7 +9,7 @@ from psycopg.errors import UniqueViolation
 
 import activity
 from access import DEFAULT_MEMBER_FEATURES, FEATURE_KEYS, FEATURES, member_features
-from auth import COOKIE_NAME, PASSWORD_MIN, _password_hash, current_user, public_user
+from auth import PASSWORD_MIN, _password_hash, current_user, public_user, session_hash
 from db import connect
 
 router = APIRouter(prefix='/team')
@@ -56,6 +55,16 @@ def _clean_features(values, role):
     return [key for key in FEATURE_KEYS if key in set(values)]
 
 
+def _check_delegated_edit(me, features, target=None, *, changes_credentials=False):
+    if me['role'] != 'user':
+        return
+    own = member_features(me)
+    before = member_features(target) if target else frozenset()
+    after = member_features({'role': 'user', 'features': features})
+    if (after - before) - own or (changes_credentials and (before | after) - own):
+        raise HTTPException(403, 'You can only delegate features your account can access.')
+
+
 def _row(user, me):
     return {**public_user(user), 'created_at': user.get('created_at'), 'last_login_at': user.get('last_login_at'),
             'features': sorted(member_features(user), key=FEATURE_KEYS.index),
@@ -88,6 +97,7 @@ def add_member(payload: NewMember, request: Request):
     if not payload.display_name.strip():
         raise HTTPException(400, 'Name is required.')
     features = _clean_features(payload.features, payload.role)
+    _check_delegated_edit(me, features)
     try:
         with connect() as conn:
             user = conn.execute(
@@ -123,6 +133,7 @@ def edit_member(user_id: uuid.UUID, payload: EditMember, request: Request):
                 raise HTTPException(400, 'You cannot lock or demote your own account.')
             email = payload.email.strip().lower()
             features = _clean_features(payload.features, role) if (payload.features is not None or role != target['role']) else target['features']
+            _check_delegated_edit(me, features, target, changes_credentials=bool(payload.password) or email != target['email'])
             # A password set by someone else is temporary: the member chooses their own at the next sign-in.
             must_change = bool(payload.password) and not is_self
             updated = conn.execute(
@@ -134,9 +145,8 @@ def edit_member(user_id: uuid.UUID, payload: EditMember, request: Request):
                  _json(features), must_change, bool(payload.password) and is_self, user_id)).fetchone()
             if payload.password or email != target['email']:
                 # Everyone else signs in again; your own current session continues.
-                token = request.cookies.get(COOKIE_NAME) or '' if is_self else ''
                 conn.execute('DELETE FROM xm.sessions WHERE user_id = %s AND token_hash <> %s',
-                             (user_id, hashlib.sha256(token.encode()).hexdigest()))
+                             (user_id, session_hash(request) if is_self else ''))
             if payload.password and not is_self:
                 activity.record(conn, 'password_reset', company_id=target['workspace_id'], user=me,
                                 detail={'target_email': email, 'target_id': str(user_id)})

@@ -19,40 +19,21 @@ export const RUN_STATUS_COLORS: Record<JevRunStatus, 'default' | 'accent' | 'suc
 };
 export const isActiveRun = (status?: JevRunStatus) => status === 'queued' || status === 'running';
 
-/* USD → IDR rate typed by the admin in Settings → AI keys. Kept in this browser only (not in the database). */
-const RATE_KEY = 'xm.ai.usd-idr-rate';
 export const DEFAULT_USD_IDR_RATE = 30000;
-export function usdIdrRate(): number {
-  try {
-    const value = Number(window.localStorage.getItem(RATE_KEY));
-    return Number.isFinite(value) && value > 0 ? value : DEFAULT_USD_IDR_RATE;
-  } catch {
-    return DEFAULT_USD_IDR_RATE;
-  }
-}
-export function setUsdIdrRate(value: number | null) {
-  try {
-    if (value && value > 0) window.localStorage.setItem(RATE_KEY, String(value));
-    else window.localStorage.removeItem(RATE_KEY);
-  } catch {
-    /* storage blocked: the rate simply is not remembered */
-  }
-}
 const rupiah = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 });
 
 /** OpenRouter credits are US dollars: "$0.0042", "$1.25"; with a rate set: "$1.25 (≈ Rp 20.375)". */
-export function usd(value: number | null | undefined, technical = false) {
+export function usd(value: number | null | undefined, technical = false, rate = DEFAULT_USD_IDR_RATE) {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const dollars = value === 0 ? '$0' : value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
-  const rate = usdIdrRate();
   if (!technical) return `Rp ${rupiah.format(value > 0 ? Math.max(1, Math.round(value * rate)) : 0)}`;
   return rate && value > 0 ? `${dollars} (≈ Rp ${rupiah.format(Math.max(1, Math.round(value * rate)))})` : dollars;
 }
 
 /** "$0.20 in · $0.80 out per 1M tokens", or "price varies" for routers and aliases. */
-export function priceText(pricing: AiPricing | null | undefined) {
+export function priceText(pricing: AiPricing | null | undefined, rate = DEFAULT_USD_IDR_RATE) {
   if (!pricing) return 'price varies';
-  const per = (value: number) => usd(value * 1e6);
+  const per = (value: number) => usd(value * 1e6, false, rate);
   if (!pricing.completion) return `${per(pricing.prompt)} in per 1M tokens`; // decision models: input tokens only
   return `${per(pricing.prompt)} in · ${per(pricing.completion)} out per 1M tokens`;
 }

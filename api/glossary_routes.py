@@ -9,10 +9,13 @@ GET /glossary/terms lists the built-in property vocabulary (legal status, unit t
 import json
 import re
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 import parser
+from access import allowed, denial_message
+from auth import current_user
 from db import connect
 from entities import GROUP_KEY
 from location_index import LocationIndex, key
@@ -69,6 +72,103 @@ def get_entries():
     with connect() as conn:
         entries = glossary_entries(conn)
     return {'entries': entries, 'defaults': default_entries(), 'categories': categories()}
+
+
+EXAMPLE_CSV = (
+    'word,meaning,type,inside area,note\n'
+    'rgcy,regency,synonym,,\n'
+    'cl,citraland,location,surabaya barat,CitraLand estate\n'
+    'kost,house,category,,Boarding houses count as houses\n'
+)
+MAX_CSV_BYTES = 2_000_000
+CSV_HEADERS = {'alias', 'istilah', 'sinonim', 'kolom a', 'asal', 'from', 'term', 'word', 'written as', 'in chats'}
+CSV_KINDS = {
+    alias: kind
+    for kind, aliases in (
+        ('synonym', ('', 'synonym', 'sinonim', 'alias', 'word', 'kata')),
+        ('location', ('location', 'place', 'lokasi', 'area', 'tempat')),
+        ('category', ('category', 'kategori', 'type', 'jenis', 'property type')),
+    )
+    for alias in aliases
+}
+
+
+@router.get('/example.csv')
+def download_example(request: Request):
+    """Download the glossary import example CSV."""
+    user = current_user(request)
+    if not user or not allowed(user, 'PUT', '/glossary/entries'):
+        raise HTTPException(403, denial_message('PUT', '/glossary/entries'))
+    return Response(EXAMPLE_CSV, media_type='text/csv', headers={
+        'Content-Disposition': 'attachment; filename="glossary-example.csv"',
+    })
+
+
+def _csv_rows(text):
+    """Read the glossary editor's CSV dialect, including quoted newlines and TSV."""
+    first_line = text.partition('\n')[0]
+    delimiter = '\t' if '\t' in first_line else ';' if ',' not in first_line and ';' in first_line else ','
+    row, value, quoted = [], [], False
+    chars = iter(enumerate(text))
+    for index, char in chars:
+        following = text[index + 1:index + 2]
+        if char == '"':
+            if quoted and following == '"':
+                value.append('"')
+                next(chars)
+            else:
+                quoted = not quoted
+        elif not quoted and char in (delimiter, '\n', '\r'):
+            row.append(''.join(value).strip())
+            value.clear()
+            if char == delimiter:
+                continue
+            if any(row):
+                yield row
+            row = []
+            if char == '\r' and following == '\n':
+                next(chars)
+        else:
+            value.append(char)
+    row.append(''.join(value).strip())
+    if any(row):
+        yield row
+
+
+def glossary_csv_preview(filename, text):
+    entries, invalid_lines, seen = [], [], set()
+    duplicates = 0
+    for number, row in enumerate(_csv_rows(text), 1):
+        if number == 1 and row[0].lower() in CSV_HEADERS:
+            continue
+        term, canonical, kind, parent, note = (row + [''] * 5)[:5]
+        kind = CSV_KINDS.get(kind.lower())
+        if kind == 'category':
+            canonical = re.sub(r'\s+', '_', canonical.lower())
+        if (
+            not term or not canonical or not kind
+            or len(term) > MAX_TEXT or len(canonical) > MAX_TEXT or len(parent) > MAX_TEXT or len(note) > MAX_NOTE
+            or kind == 'category' and canonical not in parser.CATEGORY_PATTERNS
+        ):
+            invalid_lines.append(number)
+            continue
+        key = term.lower()
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        entries.append({'term': term, 'canonical': canonical, 'kind': kind, 'parent': parent or None, 'note': note or None})
+    return {'fileName': filename, 'entries': entries, 'invalid': len(invalid_lines),
+            'invalidLines': invalid_lines, 'duplicates': duplicates}
+
+
+@router.post('/entries/preview')
+def preview_entries_csv(file: UploadFile = File(...)):
+    """Preview glossary CSV without saving. Apply reviewed entries with PUT /glossary/entries."""
+    data = file.file.read(MAX_CSV_BYTES + 1)
+    if len(data) > MAX_CSV_BYTES:
+        raise HTTPException(413, 'The file is too large. Use a CSV file of at most 2 MB.')
+    return glossary_csv_preview(file.filename, data.decode('utf-8-sig', errors='replace'))
 
 
 # ---------------------------------------------------------------- built-in property terms

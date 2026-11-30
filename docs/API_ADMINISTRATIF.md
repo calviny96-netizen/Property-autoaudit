@@ -30,7 +30,10 @@ curl --fail-with-body -b cookies.txt "$BASE/company/settings" \
 | Metode | Kegunaan | Pemilihan company |
 | --- | --- | --- |
 | Cookie sesi login | Semua fitur sesuai izin akun, termasuk tim dan konfigurasi | Header company hanya untuk admin platform |
-| `Bearer xm_internal_…` | Administrasi matching lintas company, upload, watchlist, ekspor, AI Review | Wajib `X-XM-Company-Id`; daftar company/OpenAPI boleh tanpa header |
+| `Bearer xm_internal_…` | Administrasi matching lintas company, upload, watchlist, ekspor, AI Review | Wajib `X-XM-Company-Id`; daftar company boleh tanpa header |
+
+Katalog runtime ada di `/api/docs`. Halaman Swagger, ReDoc, dan skema
+`/api/openapi.json` memerlukan sesi login akun superadmin platform yang aktif.
 | `Bearer xm_wf_…`, scope `property:export` | Preview, antrean ekspor, daftar job, PDF/ZIP, delivery receipt | Terikat company pembuat token |
 | `Bearer xm_wf_…`, scope `property:upload` | Upload dan status impor integrasi | Terikat company pembuat token |
 
@@ -166,6 +169,31 @@ Angka ini adalah probabilitas kecocokan/rekomendasi dari **decision model Jev**,
 | `GET /ai/review-runs/{id}/export?output=grouped` | PDF/ZIP hasil disetujui |
 
 Tanggal eksplisit tetap boleh diganti. Kirim kedua field tanggal suatu sisi sebagai `""` untuk semua tanggal; menghilangkan kedua field memakai default sisi tersebut. Key AI dikonfigurasi platform admin melalui `/ai/keys`; internal key tidak mendapat akses ke pengelolaan rahasia. Menjalankan review memerlukan worker serta key AI aktif dan dapat menimbulkan biaya provider.
+
+### AI Review eksternal
+
+Gunakan `POST /ai/external-batches` dengan `{"limit":200}` untuk membuat snapshot
+pasangan unik menurut skor engine. Ambil file JSON melalui
+`GET /ai/external-batches/{batch_id}/download`. Kirim seluruh hasil ke
+`POST /ai/external-batches/{batch_id}/results` seperti contoh berikut. Dalam batch
+nyata, sertakan satu item per kandidat.
+
+```json
+{
+  "results": [
+    {
+      "pair_id": "00000000-0000-0000-0000-000000000001",
+      "decision": "recommend",
+      "confidence": 0.92,
+      "reasons": ["Lokasi dan anggaran sesuai permintaan buyer."]
+    }
+  ]
+}
+```
+
+Backend menyimpan hasil sebagai run AI Review eksternal dan mengembalikan `run_id`.
+Alur ini memakai akses AI Review akun dan company yang dipilih. Penyimpanan hasil
+eksternal berjalan langsung tanpa mengantrekan worker atau memakai kredit review.
 
 ## Administrasi lain dan error
 

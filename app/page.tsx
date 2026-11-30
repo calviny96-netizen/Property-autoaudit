@@ -1,6 +1,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
+import { useEffect } from 'react';
 import { Spinner, Toast } from '@heroui/react';
 import { AdminShell } from '@/components/app/admin-shell';
 import { AppShell } from '@/components/app/app-shell';
@@ -11,6 +12,7 @@ import { LoginScreen } from '@/components/app/login-screen';
 import { ROUTES, useRoute } from '@/lib/router';
 import { CompanyProvider, ManageProvider, SessionProvider, useAuth, useCompany, useManage, useSession } from '@/lib/session';
 import type { Permissions } from '@/lib/types';
+import { UsdRateProvider } from '@/lib/usd-rate';
 
 const loading = () => <SkeletonList rows={3} />;
 const DashboardPage = dynamic(() => import('@/components/pages/dashboard-page'), { ssr: false, loading });
@@ -29,6 +31,7 @@ const AccountPage = dynamic(() => import('@/components/pages/account-page'), { s
 
 /** The five main pages a company admin can switch off per member, in the order the sidebar shows them. */
 const MAIN_PAGES = [ROUTES.home, ROUTES.match, ROUTES.recent, ROUTES.stock, ROUTES.buyers] as const;
+const MCP_AUTHORIZE_PATH = '/api/mcp/oauth/authorize';
 const PAGE_FLAG: Record<(typeof MAIN_PAGES)[number], keyof NonNullable<Permissions['pages']>> = {
   [ROUTES.home]: 'home', [ROUTES.match]: 'match', [ROUTES.recent]: 'recent', [ROUTES.stock]: 'stock', [ROUTES.buyers]: 'buyers',
 };
@@ -110,12 +113,24 @@ function Workspace() {
   return <CompanyWorkspace />;
 }
 
+function ResumeMcpAuthorization() {
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get('mcp_authorize');
+    if (!requested?.startsWith(`${MCP_AUTHORIZE_PATH}?`)) return;
+    const url = new URL(requested, window.location.origin);
+    if (url.origin === window.location.origin && url.pathname === MCP_AUTHORIZE_PATH && !url.hash) {
+      window.location.replace(url.href);
+    }
+  }, []);
+  return null;
+}
+
 export default function Home() {
   const { user, setUser, logout, failed, refreshUser } = useAuth();
   let screen;
   if (user === undefined) {
     screen = (
-      <main className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-background" aria-busy="true">
+      <main className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-white" aria-busy="true">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src="/brand-auto-audit.png" alt="Property Auto Audit" width={1024} height={418} className="h-10 w-auto" />
         <Spinner size="md" color="accent" aria-label="Loading the app" />
@@ -134,9 +149,12 @@ export default function Home() {
   } else {
     screen = (
       <SessionProvider key={user.id} user={user} logout={logout}>
+        <ResumeMcpAuthorization />
         <ManageProvider user={user}>
           <CompanyProvider>
-            <Workspace />
+            <UsdRateProvider>
+              <Workspace />
+            </UsdRateProvider>
           </CompanyProvider>
         </ManageProvider>
       </SessionProvider>

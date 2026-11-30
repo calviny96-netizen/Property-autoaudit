@@ -5,7 +5,7 @@ import { Button, Label, SearchField } from '@heroui/react';
 import { Check, RefreshCw } from 'lucide-react';
 import { ErrorNotice, Notice } from '@/components/app/primitives';
 import { number } from '@/lib/format';
-import { priceText } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 import type { AiModel, AiModels } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -15,6 +15,7 @@ const SHOWN = 40;
 export function ModelPicker({ value, onChange, models, error, loading, onRefresh }: {
   value: string; onChange: (id: string) => void; models?: AiModels; error?: string; loading?: boolean; onRefresh?: () => void;
 }) {
+  const { priceText } = useUsdPricing();
   const [search, setSearch] = useState('');
   const presets = models?.presets ?? [];
   const all = useMemo(() => models?.models ?? [], [models]);
@@ -85,6 +86,7 @@ function KindTag({ model }: { model: AiModel }) {
 }
 
 function ModelRow({ model, on, onPick }: { model: AiModel; on: boolean; onPick: () => void }) {
+  const { priceText } = useUsdPricing();
   return (
     <li>
       <button type="button" onClick={onPick} aria-pressed={on}

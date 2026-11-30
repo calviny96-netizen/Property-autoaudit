@@ -17,6 +17,28 @@ CREATE TABLE IF NOT EXISTS xm.sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON xm.sessions(expires_at);
 
+CREATE TABLE IF NOT EXISTS xm.mcp_authorization_codes (
+    code_hash text PRIMARY KEY,
+    session_id uuid NOT NULL REFERENCES xm.sessions(id) ON DELETE CASCADE,
+    client_id text NOT NULL,
+    redirect_uri text NOT NULL,
+    resource text NOT NULL,
+    challenge text NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_authorization_codes_session_idx ON xm.mcp_authorization_codes(session_id);
+
+CREATE TABLE IF NOT EXISTS xm.mcp_grants (
+    id uuid PRIMARY KEY,
+    session_id uuid NOT NULL REFERENCES xm.sessions(id) ON DELETE CASCADE,
+    client_id text NOT NULL,
+    resource text NOT NULL,
+    access_hash text NOT NULL UNIQUE,
+    refresh_hash text NOT NULL UNIQUE,
+    access_expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_grants_session_idx ON xm.mcp_grants(session_id);
+
 CREATE TABLE IF NOT EXISTS xm.user_preferences (
     user_id uuid PRIMARY KEY REFERENCES xm.users(id) ON DELETE CASCADE,
     preferences jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -227,6 +249,12 @@ CREATE TABLE IF NOT EXISTS xm.app_preferences (
  company_id text PRIMARY KEY,
  search_terms text[] NOT NULL DEFAULT ARRAY['XM Darmo'],
  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS xm.user_workspace_preferences (
+ user_id uuid NOT NULL REFERENCES xm.users(id) ON DELETE CASCADE,
+ company_id text NOT NULL REFERENCES xm.app_preferences(company_id) ON DELETE CASCADE,
+ preferences jsonb NOT NULL DEFAULT '{}'::jsonb,
+ PRIMARY KEY (user_id, company_id)
 );
 INSERT INTO xm.app_preferences(company_id, search_terms)
 SELECT 'xm', ARRAY[coalesce((SELECT nullif(trim(p.preferences->>'default_search'),'')
@@ -671,6 +699,17 @@ CREATE INDEX IF NOT EXISTS ai_reviews_pair_idx ON xm.ai_reviews(company_id, buye
 -- Decision models: P(true) per question (recommend, purpose_match, unit_match, area_match, price_match, size_match, condition_match).
 ALTER TABLE xm.ai_reviews ADD COLUMN IF NOT EXISTS probabilities jsonb;
 
+-- External reviews use a fixed candidate snapshot and create a completed run on import.
+CREATE TABLE IF NOT EXISTS xm.ai_external_batches (
+ id uuid PRIMARY KEY,
+ company_id text NOT NULL REFERENCES xm.app_preferences(company_id) ON DELETE CASCADE,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ group_by text NOT NULL,
+ candidates jsonb NOT NULL,
+ imported_hash text
+);
+CREATE INDEX IF NOT EXISTS ai_external_batches_company_idx ON xm.ai_external_batches(company_id);
+
 -- v4.10: one public ID per message *content*. content_key = md5 of the normalised part text (parser.content_hash:
 -- no signature, links, phone numbers, emoji or punctuation; case-folded). NULL = not computed yet: grouping then
 -- falls back to md5 of the exact part text (the pre-v4.10 key); the worker fills it (entities.backfill_content_keys).
@@ -747,3 +786,12 @@ CREATE TABLE IF NOT EXISTS xm.ai_prompts (
  updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS ai_prompts_company_idx ON xm.ai_prompts(company_id, owner_id);
+
+CREATE TABLE IF NOT EXISTS xm.mcp_confirmations (
+ token_hash text PRIMARY KEY,
+ user_id uuid NOT NULL REFERENCES xm.users(id) ON DELETE CASCADE,
+ grant_id uuid NOT NULL REFERENCES xm.mcp_grants(id) ON DELETE CASCADE,
+ action_hash text NOT NULL,
+ expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_confirmations_expiry_idx ON xm.mcp_confirmations(expires_at);

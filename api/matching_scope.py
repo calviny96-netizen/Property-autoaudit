@@ -63,6 +63,16 @@ def document_scope_filter(conn):
     return clause, params
 
 
+def match_pair_scope(conn):
+    """Require at least one owned side for undirected match reads."""
+    clause, params = document_scope_filter(conn)
+    if not clause or clause == ' AND false':
+        return clause, params
+    owned = '''SELECT d.id FROM xm.documents d JOIN xm.raw_messages r ON r.id=d.raw_message_id
+      WHERE d.company_id=current_setting('xm.workspace_id') AND d.active ''' + clause
+    return f' AND (m.buyer_request_id IN ({owned}) OR m.property_listing_id IN ({owned}))', params * 2
+
+
 def history_scope_filter(conn, direction=None):
     """Filter the chosen source by current rules; aggregate views accept either side.
 

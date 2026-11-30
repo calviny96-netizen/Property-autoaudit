@@ -12,8 +12,6 @@ import type { Direction, GroupBy } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { useApi } from '@/lib/workspace-context';
 
-type Output = 'grouped' | 'single';
-const OUTPUT_KEY = 'xm.match.basket-output';
 // Same order as the export: Listing → Buyer first, then Buyer → Listing.
 const DIRECTIONS: Direction[] = ['property', 'buyer'];
 const SHORT: Record<Direction, string> = { property: 'Listing → Buyer', buyer: 'Buyer → Listing' };
@@ -22,10 +20,6 @@ const TAG_STYLE: Record<Direction, string> = {
   property: 'bg-[#0b2a6f] text-white',
   buyer: 'bg-[#7dd3fc] text-[#0b2a6f]',
 };
-
-function savedOutput(): Output {
-  try { return window.localStorage.getItem(OUTPUT_KEY) === 'single' ? 'single' : 'grouped'; } catch { return 'grouped'; }
-}
 
 type Person = { key: string; title: string; phone: string; items: BasketItem[]; sources: number };
 
@@ -39,15 +33,9 @@ export function SelectionTray({ basket, groupBy }: { basket: SelectionBasket; gr
   const tracked = useMemo(() => new Set(company?.tracked_phones), [company?.tracked_phones]);
   const id = useId();
   const [open, setOpen] = useState(false);
-  const [output, setOutputState] = useState<Output>(savedOutput);
   const [confirmClear, setConfirmClear] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const { items } = basket;
-
-  const setOutput = (value: Output) => {
-    setOutputState(value);
-    try { window.localStorage.setItem(OUTPUT_KEY, value); } catch { /* storage blocked */ }
-  };
+  const { items, output, setOutput, saving } = basket;
 
   const perDirection = useMemo(() => {
     const counts: Record<Direction, number> = { buyer: 0, property: 0 };
@@ -105,7 +93,7 @@ export function SelectionTray({ basket, groupBy }: { basket: SelectionBasket; gr
               {confirmClear ? (
                 <span className="flex items-center gap-1.5">
                   <span className="text-sm font-semibold text-foreground">Clear all {number(items.length)}?</span>
-                  <Button size="sm" variant="danger-soft" onPress={() => { basket.clear(); setConfirmClear(false); setOpen(false); }}>Clear</Button>
+                  <Button size="sm" variant="danger-soft" isDisabled={saving} onPress={() => { void basket.clear().then((result) => { if (result) { setConfirmClear(false); setOpen(false); } }); }}>Clear</Button>
                   <Button size="sm" variant="tertiary" onPress={() => setConfirmClear(false)}>Keep</Button>
                 </span>
               ) : (
@@ -135,7 +123,7 @@ export function SelectionTray({ basket, groupBy }: { basket: SelectionBasket; gr
                       </span>
                       <StatusBadge status={item.status} size="sm" explain={false} className="hidden shrink-0 sm:inline-flex" />
                       <Button isIconOnly size="sm" variant="tertiary" aria-label={`Remove ${item.source_public_id ?? ''} → ${item.target_public_id ?? 'no match'} from the selection`}
-                        onPress={() => basket.remove([basket.keyOf(item)])}>
+                        isDisabled={saving} onPress={() => { void basket.remove([basket.keyOf(item)]); }}>
                         <X className="size-4" aria-hidden="true" />
                       </Button>
                     </li>
@@ -151,7 +139,7 @@ export function SelectionTray({ basket, groupBy }: { basket: SelectionBasket; gr
                 ['single', FileText, 'One PDF', `Every ${unit[0]} in one file, each with its own section covers and page numbers.`],
               ] as const).map(([value, Icon, title, hint]) => (
                 <label key={value} className={cn('flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors', output === value ? 'border-accent bg-accent-soft/50' : 'border-border hover:border-border-secondary')}>
-                  <input type="radio" name={`${id}-output`} value={value} checked={output === value} onChange={() => setOutput(value)} className="mt-1 size-4 shrink-0 accent-[var(--accent)]" />
+                  <input type="radio" name={`${id}-output`} value={value} checked={output === value} disabled={saving} onChange={() => void setOutput(value)} className="mt-1 size-4 shrink-0 accent-[var(--accent)]" />
                   <Icon className="mt-0.5 size-5 shrink-0 text-muted" aria-hidden="true" />
                   <span className="min-w-0"><span className="block text-sm font-semibold text-foreground">{title}</span><span className="block text-caption text-muted">{hint}</span></span>
                 </label>

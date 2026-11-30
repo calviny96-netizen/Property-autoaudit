@@ -100,8 +100,16 @@ if __name__ == "__main__":
     # exports and maintenance jobs in the loop below are never kept waiting.
     import threading
     from ai_review import review_loop
+    from property_mcp import cleanup_mcp_files
     threading.Thread(target=review_loop, name='jev-review', daemon=True).start()
+    next_file_cleanup = 0
     while True:
+        if time.monotonic() >= next_file_cleanup:
+            try:
+                cleanup_mcp_files()
+            except OSError as exc:
+                print(f'MCP file cleanup skipped: {exc}', flush=True)
+            next_file_cleanup = time.monotonic() + 60
         if process_maintenance():
             continue
         job_id = claim_job()

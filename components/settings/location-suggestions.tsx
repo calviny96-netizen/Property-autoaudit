@@ -4,11 +4,11 @@
  * "Unrecognized locations": place names that appear often in the company's chats but that
  * nothing recognises yet (GET /glossary/suggestions). One tap adds a phrase as a place
  * (glossary, optionally inside an area) or as another name of a cluster (POST /location-index/aliases).
- * "Ignore" only hides a phrase in this browser.
+ * Ignored phrases are saved for this account and company.
  */
 
-import { useId, useMemo, useState } from 'react';
-import { Button, Input, Label, TextField } from '@heroui/react';
+import { useEffect, useId, useMemo, useState } from 'react';
+import { Button, Input, Label, TextField, toast } from '@heroui/react';
 import { EyeOff, MapPin, MapPinPlus, RefreshCw, Link2, Undo2 } from 'lucide-react';
 import { EmptyState, ErrorNotice, Panel, SkeletonList } from '@/components/app/primitives';
 import { ClusterPicker } from '@/components/settings/cluster-picker';
@@ -16,33 +16,37 @@ import { normText, PlaceOptions, type GlossaryState } from '@/components/setting
 import { useSaveNotice } from '@/components/settings/reprocess-banner';
 import { errorMessage } from '@/lib/api';
 import { countLabel, number, titleCase } from '@/lib/format';
-import { useCompany } from '@/lib/session';
+import { usePreferenceQueue } from '@/lib/preference-queue';
 import { useData } from '@/lib/use-data';
 import type { GlossarySuggestion, GlossarySuggestionsResponse, LocationCluster, LocationWriteResponse } from '@/lib/types';
 import { useApi } from '@/lib/workspace-context';
 
 const SHOWN = 10;
-
-function readIgnored(key: string): string[] {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(key) ?? '[]');
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  } catch { return []; }
-}
-function writeIgnored(key: string, phrases: string[]) {
-  try { window.localStorage.setItem(key, JSON.stringify(phrases.slice(-500))); } catch { /* private mode: keep it for this visit only */ }
-}
+const PATH = '/preferences/locations';
+type IgnoredResponse = { ignored: string[] | null };
 
 export function LocationSuggestions({ glossary, onLocationsChanged }: { glossary: GlossaryState; onLocationsChanged?: () => void }) {
   const api = useApi();
-  const { company } = useCompany();
-  const storageKey = `xm.ignored-places.${company?.company_name ?? 'company'}`;
+  const enqueue = usePreferenceQueue();
   const [version, setVersion] = useState(0);
-  const [ignored, setIgnored] = useState<string[]>(() => readIgnored(storageKey));
+  const [ignored, setIgnored] = useState<string[]>([]);
   const [handled, setHandled] = useState<string[]>([]);
   const [showIgnored, setShowIgnored] = useState(false);
   const [limit, setLimit] = useState(SHOWN);
   const suggestions = useData((signal) => api.get<GlossarySuggestionsResponse>('/glossary/suggestions?limit=50', signal), [version]);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void enqueue(async () => {
+        const result = await api.get<IgnoredResponse>(PATH);
+        if (active) setIgnored(result.ignored ?? []);
+      }).catch(() => {});
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, [api, enqueue, version]);
 
   const items = useMemo(() => (suggestions.data?.items ?? []).filter((item) => !handled.includes(item.phrase)), [suggestions.data, handled]);
   const open = items.filter((item) => !ignored.includes(item.phrase));
@@ -51,8 +55,10 @@ export function LocationSuggestions({ glossary, onLocationsChanged }: { glossary
   const shown = list.slice(0, limit);
 
   function ignore(phrase: string, on: boolean) {
-    const next = on ? [...new Set([...ignored, phrase])] : ignored.filter((item) => item !== phrase);
-    setIgnored(next); writeIgnored(storageKey, next);
+    void enqueue(async () => {
+      const result = await api.patch<IgnoredResponse>(PATH, on ? { ignore: [phrase] } : { restore: [phrase] });
+      setIgnored(result.ignored ?? []);
+    }).catch((reason) => toast.danger(errorMessage(reason, 'The ignored place names could not be saved.')));
   }
 
   return (

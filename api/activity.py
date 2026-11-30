@@ -30,6 +30,8 @@ _RULES = [
     ('POST', r'/team/users$', 'member_added'),
     ('PUT', r'/team/users/', 'member_edited'),
     ('POST', r'/ai/review-runs$', 'ai_review_started'),
+    ('POST', r'/ai/external-batches$', 'ai_external_batch_created'),
+    ('POST', r'/ai/external-batches/[^/]+/results$', 'ai_external_batch_imported'),
     ('POST', r'/ai/review-runs/[^/]+/cancel$', 'ai_review_cancelled'),
     ('PUT', r'/ai/reviews/', 'ai_review_overridden'),
     ('POST', r'/ai/keys$', 'ai_key_added'),
@@ -48,6 +50,7 @@ SKIPPED = re.compile(r'^/(?:workspace/recommendations|buyers/recommendations/bat
 
 ACTION_LABELS = {
     'login': 'Signed in', 'login_failed': 'Sign-in failed', 'logout': 'Signed out', 'register': 'Company registered',
+    'mcp_connected': 'Connected an MCP client', 'mcp_disconnected': 'Disconnected an MCP client',
     'upload': 'Uploaded a chat export', 'reprocess': 'Reprocessed results', 'export_pdf': 'Exported a PDF',
     'export_all': 'Exported all matches', 'settings_changed': 'Changed matching settings',
     'company_settings_changed': 'Changed company settings', 'keywords_changed': 'Changed company keywords',
@@ -55,6 +58,7 @@ ACTION_LABELS = {
     'watchlist_changed': 'Changed the sales watchlist', 'stock_snapshot': 'Saved a stock snapshot',
     'status_marked': 'Marked a status', 'member_added': 'Added a team member', 'member_edited': 'Edited a team member',
     'ai_review_started': 'Started an AI review', 'ai_review_cancelled': 'Cancelled an AI review',
+    'ai_external_batch_created': 'Created an external AI review batch', 'ai_external_batch_imported': 'Imported external AI review results',
     'ai_review_overridden': 'Overrode an AI decision', 'ai_key_added': 'Added an AI key', 'ai_key_removed': 'Removed an AI key',
     'ai_key_default': 'Changed the default AI key', 'integration_key_added': 'Added an integration key',
     'integration_key_removed': 'Removed an integration key', 'password_changed': 'Changed password',

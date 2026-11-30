@@ -10,7 +10,7 @@ import {
   EmptyState, ErrorNotice, FilterGroup, PageHeader, PagerBar, Panel, Segmented, SkeletonList, SkeletonStats, StatCard,
 } from '@/components/app/primitives';
 import { COMPANY_STATUS_LABELS, companyStatusColor, countLabel, dateTime, number, relativeDateTime } from '@/lib/format';
-import { usd } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 import { ROUTE_PARAMS, useRoute, type Navigate } from '@/lib/router';
 import { useData, useDebounced } from '@/lib/use-data';
 import type { ActivityLog, ActivityRow, CompanyUsage, UsageMonthly, UsageReport } from '@/lib/types';
@@ -32,6 +32,7 @@ const byCost = (a: CompanyUsage, b: CompanyUsage) => b.cost_period - a.cost_peri
 
 /** Platform administrator only: what every company costs and does, plus the activity log. */
 export default function UsagePage({ params }: { params?: URLSearchParams; navigate?: Navigate } = {}) {
+  const { usd } = useUsdPricing();
   const route = useRoute();
   const search = params ?? route.params;
   const api = useApi();
@@ -181,6 +182,7 @@ function Item({ label, children }: { label: string; children: ReactNode }) {
 
 /** A dollar amount with the full "$ (≈ Rp)" text on hover; estimated costs get a small marker. */
 function Cost({ value, estimated }: { value: number; estimated?: boolean }) {
+  const { usd } = useUsdPricing();
   return <span title={`${usd(value)}${estimated ? ' (estimated from token counts)' : ''}`}>{dollars(value)}{estimated && value > 0 && <span className="ml-1 text-caption font-normal text-muted">est.</span>}</span>;
 }
 
@@ -190,6 +192,7 @@ const MAX_SERIES = 6;
 
 /** Stacked horizontal bars, one per month, without Chart.js: costs are cents, which its integer axes would hide. */
 function MonthlyChart({ data }: { data: UsageMonthly }) {
+  const { usd } = useUsdPricing();
   const months = [...new Set(data.rows.map((row) => row.month))].sort();
   const perCompany = new Map<string, { name: string; total: number }>();
   for (const row of data.rows) {

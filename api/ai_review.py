@@ -39,6 +39,8 @@ router = APIRouter(prefix='/ai')
 
 PROMPT_VERSION = 'jev-v1'
 DECISION_PROMPT_VERSION = 'jev-d2'
+EXTERNAL_MODEL = 'external'
+EXTERNAL_MODEL_LABEL = 'External AI Review'
 RECOMMEND_AT = 0.70  # recommend probability at or above: recommend
 REJECT_AT = 0.40     # strictly below: reject; 40% through <70%: unsure
 OPENROUTER = os.getenv('XM_OPENROUTER_URL', 'https://openrouter.ai/api/v1').rstrip('/')
@@ -208,6 +210,8 @@ def prompt_version_for(model):
 
 
 def model_label(model):
+    if model == EXTERNAL_MODEL:
+        return EXTERNAL_MODEL_LABEL
     return next((preset['name'] for preset in PRESETS if preset['id'] == model), model)
 
 
@@ -526,6 +530,8 @@ class ReviewScope(MatchingPeriods):
     @classmethod
     def model_value(cls, value):
         value = (value or '').strip()
+        if value == EXTERNAL_MODEL:
+            raise ValueError('Use the external batch endpoints for external reviews.')
         if not MODEL_ID.fullmatch(value):
             raise ValueError('Choose a valid model.')
         return value

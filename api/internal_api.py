@@ -9,7 +9,7 @@ from db import connect
 
 # Keep account administration, deployment and credential management session-only.
 READ_PATHS = {
-    '/admin/companies', '/openapi.json', '/stats', '/dashboard/overview',
+    '/admin/companies', '/stats', '/dashboard/overview',
     '/stock/overview', '/stock/log', '/stock/export', '/company/settings',
     '/workspace', '/workspace/groups', '/workspace/dates', '/entities/lookup',
     '/entities/summary', '/matches/recent', '/matches/recent/days',
@@ -80,7 +80,7 @@ def authenticate(request):
     if request.headers.get('X-XM-User-Id'):
         raise HTTPException(403, 'Use X-XM-Company-Id with the internal API key.')
     company = request.headers.get('X-XM-Company-Id', '').strip()
-    if not company and path not in ('/admin/companies', '/openapi.json'):
+    if not company and path != '/admin/companies':
         raise HTTPException(400, 'The X-XM-Company-Id header is required.')
     with connect() as conn:
         # A real platform administrator supplies the actor ID for stock audit records.

@@ -2,7 +2,8 @@
 
 Dihasilkan dari aplikasi FastAPI. Path di bawah memakai prefix `/api` pada web; port backend langsung tidak memakai prefix tersebut.
 
-Kontrak request/response lengkap: [openapi.json](openapi.json). Panduan autentikasi dan alur sehari-hari: [API_ADMINISTRATIF.md](API_ADMINISTRATIF.md).
+Kontrak runtime tersedia di `/api/docs` melalui sesi login superadmin platform.
+Repo juga menyimpan [snapshot OpenAPI](openapi.json) dan [panduan autentikasi](API_ADMINISTRATIF.md).
 
 | Metode | Path | Fungsi |
 | --- | --- | --- |
@@ -115,6 +116,10 @@ Kontrak request/response lengkap: [openapi.json](openapi.json). Panduan autentik
 | DELETE | `/api/ai/keys/{key_id}` | Delete Key |
 | GET | `/api/ai/models` | List Models |
 | POST | `/api/ai/review-runs/estimate` | Estimate Run |
+| POST | `/api/ai/external-batches` | Buat snapshot kandidat AI Review eksternal |
+| GET | `/api/ai/external-batches/{batch_id}` | Baca snapshot kandidat |
+| GET | `/api/ai/external-batches/{batch_id}/download` | Unduh snapshot kandidat sebagai JSON |
+| POST | `/api/ai/external-batches/{batch_id}/results` | Simpan hasil review eksternal |
 | POST | `/api/ai/review-runs` | Create Run |
 | GET | `/api/ai/review-runs` | List Runs |
 | GET | `/api/ai/review-runs/{run_id}` | Get Run |

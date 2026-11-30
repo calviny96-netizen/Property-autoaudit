@@ -8,7 +8,8 @@ import { NewReview } from '@/components/jev/new-review';
 import { PairHistory } from '@/components/jev/pair-history';
 import { RunView } from '@/components/jev/run-view';
 import { countLabel, number, relativeDateTime } from '@/lib/format';
-import { RUN_STATUS_COLORS, RUN_STATUS_LABELS, isActiveRun, usd } from '@/lib/jev';
+import { RUN_STATUS_COLORS, RUN_STATUS_LABELS, isActiveRun } from '@/lib/jev';
+import { useUsdPricing } from '@/lib/usd-rate';
 import { ROUTES, ROUTE_PARAMS, useRoute, type Navigate } from '@/lib/router';
 import { useCompany, useSession } from '@/lib/session';
 import type { AiKey, AiModels, JevRun } from '@/lib/types';
@@ -69,6 +70,7 @@ function Overview({ onOpenRun, onOpenKeys, onHistory, onPage }: { onPage: (page:
 function ReviewList({ page, archive = false, onPage, onOpenRun }: {
   page: number; archive?: boolean; onPage: (page: number) => void; onOpenRun: (id: string) => void;
 }) {
+  const { usd } = useUsdPricing();
   const api = useApi();
   const technical = useSession().user.role === 'admin';
   const runs = useData((signal) => api.get<{ runs: JevRun[]; has_more: boolean }>(

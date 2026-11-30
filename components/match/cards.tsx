@@ -15,11 +15,11 @@ import type { Direction, EntityStatus, OwnershipTier, Row, Temperature } from '@
 import { cn } from '@/lib/utils';
 
 /** Native checkbox with a big, always-clickable box (44 px touch area). */
-export function PickBox({ label, checked, onChange, className }: { label: string; checked: boolean; onChange: () => void; className?: string }) {
+export function PickBox({ label, checked, disabled, onChange, className }: { label: string; checked: boolean; disabled?: boolean; onChange: () => void; className?: string }) {
   return (
     <label className={cn('relative z-10 flex size-11 shrink-0 cursor-pointer items-center justify-center', className)}>
-      <input type="checkbox" aria-label={label} checked={checked} onChange={onChange} className="peer absolute inset-0 m-0 size-full cursor-pointer opacity-0" />
-      <span aria-hidden="true" className="flex size-6 items-center justify-center rounded-md border-2 border-border bg-surface text-accent-foreground transition peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 [&>svg]:opacity-0 peer-checked:[&>svg]:opacity-100">
+      <input type="checkbox" aria-label={label} checked={checked} disabled={disabled} onChange={onChange} className="peer absolute inset-0 m-0 size-full cursor-pointer opacity-0" />
+      <span aria-hidden="true" className="flex size-6 items-center justify-center rounded-md border-2 border-border bg-surface text-accent-foreground transition peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-disabled:opacity-50 [&>svg]:opacity-0 peer-checked:[&>svg]:opacity-100">
         <Check className="size-4" strokeWidth={3} />
       </span>
     </label>
@@ -301,8 +301,8 @@ const PAIR_STYLE: Record<Temperature, string> = {
 };
 
 /** A suggested counterpart for the selected buyer/listing: status, the human reasons, and quick actions. */
-export function RecommendationCard({ target, source, direction, checked, onCheck, onStatus, extra }: {
-  target: Row; source: Row; direction: Direction; checked: boolean; onCheck: () => void; onStatus: (status: EntityStatus) => void; extra?: ReactNode;
+export function RecommendationCard({ target, source, direction, checked, checkDisabled, onCheck, onStatus, extra }: {
+  target: Row; source: Row; direction: Direction; checked: boolean; checkDisabled?: boolean; onCheck: () => void; onStatus: (status: EntityStatus) => void; extra?: ReactNode;
 }) {
   const targetKind = direction === 'buyer' ? 'property' : 'buyer';
   const pair = matchStatusOf(target);
@@ -314,7 +314,7 @@ export function RecommendationCard({ target, source, direction, checked, onCheck
   return (
     <article style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 280px' }} className={cn('rounded-2xl border p-4 shadow-card', PAIR_STYLE[pair])}>
       <div className="flex items-start gap-2">
-        <PickBox label={`Include ${name}${target.public_id && target.public_id !== name ? ` (${target.public_id})` : ''} in the PDF`} checked={checked} onChange={onCheck} className="-mt-2 -ml-2" />
+        <PickBox label={`Include ${name}${target.public_id && target.public_id !== name ? ` (${target.public_id})` : ''} in the PDF`} checked={checked} disabled={checkDisabled} onChange={onCheck} className="-mt-2 -ml-2" />
         <div className="min-w-0 flex-1">
           <p className="text-body leading-snug font-semibold break-words text-foreground">{title}</p>
           <p className="mt-0.5 text-caption text-muted"><LastSeen row={target} /></p>

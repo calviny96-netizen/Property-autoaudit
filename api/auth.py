@@ -20,9 +20,10 @@ SESSION_DAYS = 7
 PASSWORD_MIN = 6
 PASSWORD_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
 
-USER_SQL = """SELECT u.id, u.email, u.display_name, u.role, u.is_locked, u.workspace_id, u.must_change_password, u.features,
-                     ap.company_name, coalesce(ap.status, 'active') AS company_status
-              FROM xm.users u LEFT JOIN xm.app_preferences ap ON ap.company_id=u.workspace_id"""
+USER_COLUMNS = """u.id, u.email, u.display_name, u.role, u.is_locked, u.workspace_id, u.must_change_password, u.features,
+                  ap.company_name, coalesce(ap.status, 'active') AS company_status"""
+USER_FROM = 'FROM xm.users u LEFT JOIN xm.app_preferences ap ON ap.company_id=u.workspace_id'
+USER_SQL = f'SELECT {USER_COLUMNS} {USER_FROM}'
 
 
 class LoginRequest(BaseModel):
@@ -215,10 +216,15 @@ class FirstPassword(BaseModel):
 
 def _replace_password(conn, request: Request, user_id, new_password: str):
     conn.execute('UPDATE xm.users SET password_hash=%s, must_change_password=false WHERE id=%s', (_password_hash(new_password), user_id))
-    token = request.cookies.get(COOKIE_NAME) or ''
     # Other devices must sign in again with the new password; this session continues.
-    conn.execute('DELETE FROM xm.sessions WHERE user_id=%s AND token_hash<>%s',
-                 (user_id, hashlib.sha256(token.encode()).hexdigest()))
+    conn.execute('DELETE FROM xm.sessions WHERE user_id=%s AND token_hash<>%s', (user_id, session_hash(request)))
+
+
+def session_hash(request: Request):
+    if getattr(request.state, 'xm_mcp_dispatch', False):
+        user = current_user(request)
+        return user['_mcp_session_hash']
+    return hashlib.sha256(request.cookies.get(COOKIE_NAME, '').encode()).hexdigest()
 
 
 @router.put('/password', status_code=204)
