@@ -13,6 +13,7 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Form, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 import activity
@@ -75,10 +76,10 @@ def settings():
         raise HTTPException(404, 'Property MCP is disabled.')
     try:
         parsed = urlsplit(resource)
-        clients = json.loads(os.getenv('XM_MCP_CLIENTS', '{}'))
+        clients = json.loads(os.getenv('XM_MCP_CLIENTS', '').strip() or '{}')
         if (
             not _redirect_allowed(resource) or parsed.path != '/api/mcp' or parsed.query
-            or not isinstance(clients, dict) or not clients
+            or not isinstance(clients, dict)
             or any(not client or len(client) > 160 or not isinstance(uris, list) or not uris
                    or any(not _redirect_allowed(uri) for uri in uris) for client, uris in clients.items())
         ):
@@ -86,6 +87,85 @@ def settings():
     except ValueError as exc:
         raise HTTPException(503, 'Property MCP configuration is invalid.') from exc
     return Settings(resource, f'{parsed.scheme}://{parsed.netloc}', clients)
+
+
+def _client_redirects(conn, config, client_id):
+    if client_id in config.clients:
+        return config.clients[client_id]
+    if not re.fullmatch(r'xm_dcr_[A-Za-z0-9_-]{43}', client_id):
+        return ()
+    row = conn.execute(
+        'SELECT redirect_uris FROM xm.mcp_oauth_clients WHERE client_id=%s AND resource=%s',
+        (client_id, config.resource),
+    ).fetchone()
+    return row['redirect_uris'] if row else ()
+
+
+def _registered_redirects(config, client_id):
+    if client_id in config.clients:
+        return config.clients[client_id]
+    if not client_id:
+        return ()
+    with connect() as conn:
+        return _client_redirects(conn, config, client_id)
+
+
+def _registration_redirect_allowed(uri):
+    if not _redirect_allowed(uri) or '#' in uri:
+        return False
+    reserved = {'code', 'error', 'error_description', 'error_uri', 'iss', 'state'}
+    return not reserved.intersection(key for key, _ in parse_qsl(urlsplit(uri).query))
+
+
+def _register_client(config, redirect_uris, name):
+    client_id = 'xm_dcr_' + secrets.token_urlsafe(32)
+    with connect() as conn:
+        conn.execute(
+            'INSERT INTO xm.mcp_oauth_clients(client_id,resource,redirect_uris) VALUES(%s,%s,%s)',
+            (client_id, config.resource, redirect_uris),
+        )
+    issued = {
+        'client_id': client_id, 'client_id_issued_at': int(time.time()), 'redirect_uris': redirect_uris,
+        'token_endpoint_auth_method': 'none', 'grant_types': ['authorization_code', 'refresh_token'],
+        'response_types': ['code'], 'scope': SCOPE,
+    }
+    if name:
+        issued['client_name'] = name
+    return JSONResponse(issued, status_code=201, headers=NO_STORE)
+
+
+@router.post('/mcp/oauth/register')
+async def register_client(request: Request):
+    config = settings()
+    if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+        return _oauth_error('invalid_client_metadata')
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32 * 1024:
+            return JSONResponse({'error': 'invalid_client_metadata'}, status_code=413, headers=NO_STORE)
+        body.extend(chunk)
+    try:
+        metadata = json.loads(body)
+    except (ValueError, RecursionError):
+        return _oauth_error('invalid_client_metadata')
+    if not isinstance(metadata, dict):
+        return _oauth_error('invalid_client_metadata')
+    redirects = metadata.get('redirect_uris')
+    if (not isinstance(redirects, list) or not 1 <= len(redirects) <= 10
+            or any(not _registration_redirect_allowed(uri) for uri in redirects)):
+        return _oauth_error('invalid_redirect_uri')
+    grants = metadata.get('grant_types', ['authorization_code'])
+    name = metadata.get('client_name', '')
+    if (
+        metadata.get('token_endpoint_auth_method', 'none') != 'none'
+        or metadata.get('response_types', ['code']) != ['code']
+        or not isinstance(grants, list) or 'authorization_code' not in grants
+        or any(grant not in ('authorization_code', 'refresh_token') for grant in grants)
+        or not isinstance(name, str) or len(name) > 160
+        or metadata.get('scope', SCOPE) not in ('', SCOPE)
+    ):
+        return _oauth_error('invalid_client_metadata')
+    return await run_in_threadpool(_register_client, config, list(dict.fromkeys(redirects)), name)
 
 
 def _digest(value):
@@ -123,8 +203,8 @@ def authenticate(request: Request):
             """,
             (_digest(token), config.resource),
         ).fetchone()
-    if not _active(user) or user.pop('client_id') not in config.clients:
-        raise _unauthorized(config, invalid=True)
+        if not _active(user) or not _client_redirects(conn, config, user.pop('client_id')):
+            raise _unauthorized(config, invalid=True)
     return user
 
 
@@ -143,6 +223,7 @@ def authorization_metadata():
         'issuer': config.origin,
         'authorization_endpoint': config.oauth + '/authorize',
         'token_endpoint': config.oauth + '/token',
+        'registration_endpoint': config.oauth + '/register',
         'revocation_endpoint': config.oauth + '/revoke',
         'response_types_supported': ['code'],
         'grant_types_supported': ['authorization_code', 'refresh_token'],
@@ -170,7 +251,7 @@ def _authorization_params(config, data):
     )}
     if (
         values['response_type'] != 'code'
-        or not values['client_id'] or values['redirect_uri'] not in config.clients.get(values['client_id'], ())
+        or not values['client_id'] or values['redirect_uri'] not in _registered_redirects(config, values['client_id'])
         or values['scope'] not in {'', SCOPE} or values['resource'] not in {'', config.resource}
         or len(values['state']) > 2048
         or values['code_challenge_method'] != 'S256' or not CHALLENGE.fullmatch(values['code_challenge'])
@@ -227,7 +308,7 @@ def authorize(request: Request):
     fields = {**values, 'expires': str(expires), 'csrf_token': _consent_mac(cookie, values, expires)}
     hidden = ''.join(f'<input type="hidden" name="{name}" value="{escape(value)}">' for name, value in fields.items())
     return _page(
-        f'<p><strong>{escape(values["client_id"])}</strong> is requesting access as '
+        f'<p>The client with callback <strong>{escape(values["redirect_uri"])}</strong> is requesting access as '
         f'<strong>{escape(user["email"])}</strong>. It can read and make changes using your account permissions.</p>'
         f'<form method="post" action="{AUTHORIZE_PATH}">{hidden}'
         '<button name="decision" value="allow">Allow access</button>'
@@ -334,8 +415,6 @@ def token_exchange(
     scope: str = Form(''),
 ):
     config = settings()
-    if client_id not in config.clients:
-        return _oauth_error('invalid_client')
     if resource not in {'', config.resource}:
         return _oauth_error('invalid_target')
     if scope not in {'', SCOPE}:
@@ -343,8 +422,11 @@ def token_exchange(
     if grant_type not in {'authorization_code', 'refresh_token'}:
         return _oauth_error('unsupported_grant_type')
     with connect() as conn:
+        redirects = _client_redirects(conn, config, client_id)
+        if not redirects:
+            return _oauth_error('invalid_client')
         if grant_type == 'authorization_code':
-            if redirect_uri not in config.clients[client_id]:
+            if redirect_uri not in redirects:
                 return _oauth_error('invalid_grant')
             grant = _exchange_code(conn, config, client_id, code, code_verifier, redirect_uri)
         else:
@@ -377,7 +459,7 @@ def token_exchange(
 @router.post('/mcp/oauth/revoke')
 def revoke(token: str = Form(), client_id: str = Form('')):
     config = settings()
-    if client_id not in config.clients:
+    if not _registered_redirects(config, client_id):
         return _oauth_error('invalid_client')
     if len(token) <= 100:
         digest = _digest(token)

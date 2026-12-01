@@ -17,6 +17,13 @@ CREATE TABLE IF NOT EXISTS xm.sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON xm.sessions(expires_at);
 
+CREATE TABLE IF NOT EXISTS xm.mcp_oauth_clients (
+    client_id text PRIMARY KEY,
+    resource text NOT NULL,
+    redirect_uris text[] NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS xm.mcp_authorization_codes (
     code_hash text PRIMARY KEY,
     session_id uuid NOT NULL REFERENCES xm.sessions(id) ON DELETE CASCADE,

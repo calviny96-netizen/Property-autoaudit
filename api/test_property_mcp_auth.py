@@ -95,8 +95,8 @@ class PropertyMcpAuthTests(ServerTestCase):
         self.assertEqual(result['state'], [params['state']])
         self.assertEqual(result['iss'], ['https://property.example.test'])
         return {
-            'grant_type': 'authorization_code', 'code': result['code'][0], 'client_id': CLIENT_ID,
-            'code_verifier': verifier, 'redirect_uri': REDIRECT, 'resource': RESOURCE,
+            'grant_type': 'authorization_code', 'code': result['code'][0], 'client_id': params['client_id'],
+            'code_verifier': verifier, 'redirect_uri': params['redirect_uri'], 'resource': RESOURCE,
         }
 
     def exchange(self, form, status=200):
@@ -121,6 +121,40 @@ class PropertyMcpAuthTests(ServerTestCase):
             cursor = page.get('nextCursor')
             if not cursor:
                 return names
+
+    def test_dynamic_public_client_without_manual_configuration(self):
+        _, _, browser = self.make_company('MCP DCR')
+        anonymous = urllib.request.build_opener()
+        with patch.dict(os.environ, {'XM_MCP_CLIENTS': ''}):
+            metadata, _ = self.request(anonymous, '/.well-known/oauth-authorization-server')
+            self.assertEqual(metadata['registration_endpoint'], RESOURCE + '/oauth/register')
+            register = '/mcp/oauth/register'
+            for redirect in ('http://example.test/callback', 'https://example.test/callback#bad',
+                             'https://example.test/callback?code=existing'):
+                error, _ = self.request(anonymous, register, data={'redirect_uris': [redirect]}, status=400)
+                self.assertEqual(error['error'], 'invalid_redirect_uri')
+            client, _ = self.request(anonymous, register, data={
+                'client_name': 'Property test client', 'redirect_uris': [REDIRECT],
+                'token_endpoint_auth_method': 'none',
+                'grant_types': ['authorization_code', 'refresh_token'], 'response_types': ['code'],
+            }, status=201)
+            self.assertNotIn('client_secret', client)
+            client_id = client['client_id']
+            _, params = self.authorization_request(client_id=client_id, redirect_uri=REDIRECT + '/wrong')
+            self.request(browser, '/mcp/oauth/authorize?' + urlencode(params), status=400)
+            _, params = self.authorization_request(client_id=client_id, code_challenge_method='plain')
+            self.request(browser, '/mcp/oauth/authorize?' + urlencode(params), status=400)
+            form = self.authorize_code(browser, client_id=client_id)
+            self.assertEqual(self.exchange({**form, 'code_verifier': 'x' * 43}, 400)['error'], 'invalid_grant')
+            tokens = self.exchange(form)
+            result = self.tool(tokens['access_token'], 'property_get_auth_me')
+            self.assertEqual(result['role'], 'company_admin')
+            self.tool(tokens['access_token'], 'property_get_company_settings',
+                      {'company_id': 'another-company'}, status=403)
+            renewed = self.exchange({'client_id': client_id, 'grant_type': 'refresh_token',
+                                     'refresh_token': tokens['refresh_token']})
+            self.call(browser, '/auth/logout', method='POST', status=204)
+            self.request(anonymous, '/mcp', token=renewed['access_token'], data={}, status=401)
 
     def test_login_pkce_rotation_and_logout(self):
         _, _, browser = self.make_company('MCP Login')

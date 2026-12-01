@@ -100,7 +100,8 @@ PDF layout regressions: install `api/requirements-test.txt` and run `python3 -m 
 
 ## Property MCP
 
-Server MCP tersedia di `/api/mcp` setelah URL dan client OAuth dikonfigurasi.
+Server MCP tersedia di `/api/mcp` setelah URL publik dikonfigurasi. Client OAuth
+yang mendukung DCR mendaftar otomatis.
 Login memakai akun Property yang sama dengan web. Tool mengikuti role, akses
 fitur, dan company akun pada saat dipanggil. Lihat [cara menyiapkan dan memakai
 MCP](docs/MCP_COVERAGE.md#setup-dan-pemakaian).

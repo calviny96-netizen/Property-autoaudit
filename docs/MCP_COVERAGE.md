@@ -55,10 +55,12 @@ Keranjang, format, petunjuk, dan saran yang diabaikan mengikuti akun yang login 
 
 1. Atur `XM_MCP_PUBLIC_URL` ke URL HTTPS Property yang berakhiran `/api/mcp`.
    Untuk pengembangan lokal, gunakan origin loopback tempat frontend dan proxy berjalan.
-2. Isi `XM_MCP_CLIENTS` dengan objek JSON yang memetakan ID client OAuth yang sudah
-   terdaftar ke daftar redirect URI persis seperti konfigurasi client. Client memakai
-   Authorization Code dengan PKCE S256 dan autentikasi client `none`. Set
-   `XM_COOKIE_SECURE=1` pada deployment HTTPS.
+2. Set `XM_COOKIE_SECURE=1` pada deployment HTTPS. Client yang mendukung OAuth DCR
+   mendaftar melalui `/api/mcp/oauth/register`, yang diiklankan lewat `registration_endpoint`.
+   Client memakai Authorization Code dengan PKCE S256 dan autentikasi client `none`.
+   Callback harus berupa HTTPS atau HTTP loopback dan harus cocok persis saat login.
+   Untuk client yang memerlukan registrasi manual, `XM_MCP_CLIENTS` bersifat opsional
+   dan memetakan ID client ke daftar redirect URI.
 3. Jalankan rilis API, worker, UI, dan konfigurasi proxy dari commit yang sama.
    API dan worker perlu berbagi direktori file MCP. Default-nya
    `/data/mcp-artifacts` pada volume `/data` yang sudah dipakai keduanya.
@@ -93,9 +95,9 @@ diakses dengan bearer token dari koneksi yang sama. Client yang hanya dapat
 memanggil tool bisa membaca isi file bertahap melalui `property_read_file`
 dengan `next_offset`. File MCP kedaluwarsa setelah satu jam.
 
-Cakupan login saat ini menggunakan client OAuth yang didaftarkan dalam
-`XM_MCP_CLIENTS`. Uji login, penemuan tool, dan pengambilan file dengan client
-target di staging sebelum mengaktifkannya di produksi.
+Uji registrasi, login, penemuan tool, dan pengambilan file dengan client target
+di staging. Pastikan kedua URL OAuth discovery di bawah `/.well-known/`
+diteruskan ke backend API.
 
 ## AI Review eksternal
 
