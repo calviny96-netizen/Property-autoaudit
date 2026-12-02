@@ -430,6 +430,13 @@ CREATE TABLE IF NOT EXISTS xm.tracked_sales (
  created_by uuid,
  PRIMARY KEY (company_id, phone)
 );
+-- AI Review tolerance preferences of one sales number, in % (NULL = the company's Warm allowance in match_settings).
+-- Only AI Review reads them (review_context.Knowledge); the matching engine always uses the company settings.
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS price_up_pct numeric CHECK (price_up_pct BETWEEN 0 AND 100);
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS land_down_pct numeric CHECK (land_down_pct BETWEEN 0 AND 100);
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS land_up_pct numeric CHECK (land_up_pct BETWEEN 0 AND 100);
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_down_pct numeric CHECK (building_down_pct BETWEEN 0 AND 100);
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_up_pct numeric CHECK (building_up_pct BETWEEN 0 AND 100);
 CREATE TABLE IF NOT EXISTS xm.stock_log (
  id bigserial PRIMARY KEY,
  company_id text NOT NULL DEFAULT current_setting('xm.workspace_id'),
@@ -635,6 +642,21 @@ CREATE INDEX IF NOT EXISTS ai_keys_company_idx ON xm.ai_keys(company_id, created
 CREATE UNIQUE INDEX IF NOT EXISTS ai_keys_one_default_idx ON xm.ai_keys(company_id) WHERE is_default;
 -- The company's last chosen review model.
 ALTER TABLE xm.app_preferences ADD COLUMN IF NOT EXISTS ai_review_model text;
+-- AI Review model list: the platform admin adds OpenRouter models by ID after an availability check (no catalogue
+-- download). Prices are the median over the model's providers at the last check. The default model is always listed.
+CREATE TABLE IF NOT EXISTS xm.ai_review_models (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  context_length integer,
+  prompt_price numeric,
+  completion_price numeric,
+  json_mode boolean,
+  added_by uuid,
+  added_at timestamptz NOT NULL DEFAULT now(),
+  checked_at timestamptz
+);
+INSERT INTO xm.ai_review_models(id,name) VALUES ('z-ai/glm-5.3-flash','GLM 5.3 Flash') ON CONFLICT (id) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS xm.ai_review_runs (
  id uuid PRIMARY KEY,
  company_id text NOT NULL,
@@ -654,6 +676,8 @@ CREATE TABLE IF NOT EXISTS xm.ai_review_runs (
 );
 CREATE INDEX IF NOT EXISTS ai_review_runs_company_idx ON xm.ai_review_runs(company_id, created_at DESC);
 ALTER TABLE xm.app_preferences ADD COLUMN IF NOT EXISTS ai_review_credits_used integer NOT NULL DEFAULT 0 CHECK (ai_review_credits_used >= 0);
+-- The month ai_review_credits_used counts (1st of the month, Jakarta time); NULL or an earlier month = nothing used yet.
+ALTER TABLE xm.app_preferences ADD COLUMN IF NOT EXISTS ai_review_credits_month date;
 ALTER TABLE xm.ai_review_runs ADD COLUMN IF NOT EXISTS request_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS ai_review_request_idx ON xm.ai_review_runs(company_id, request_id) WHERE request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ai_review_runs_pending_idx ON xm.ai_review_runs(created_at) WHERE status IN ('queued','running');

@@ -53,7 +53,7 @@ export type Permissions = {
   edit_company_search: boolean;
   edit_personal_search: boolean;
   mark_status: boolean;
-  /** AI Review (AI keys, review runs, Jev badges): super admins only. */
+  /** AI Review (AI keys, review runs, AI badges): super admins only. */
   jev_review?: boolean;
   /** Main pages this account may open (members: what their company admin granted). */
   pages?: Record<'home' | 'match' | 'recent' | 'stock' | 'buyers', boolean>;
@@ -234,6 +234,10 @@ export type ImportRow = {
   new_custom?: number;
 };
 
+/** AI Review tolerances a watchlist sales number may set, in % (null = the company's Warm allowance). Matching ignores them. */
+export type SalesPreferenceField = 'price_up_pct' | 'land_down_pct' | 'land_up_pct' | 'building_down_pct' | 'building_up_pct';
+export type SalesPreferences = Record<SalesPreferenceField, number | null>;
+
 export type StockTracked = {
   phone: string;
   label: string | null;
@@ -243,6 +247,7 @@ export type StockTracked = {
   last_posted_at: string | null;
   history: { at: string; ready: number; total: number }[];
   tracked_since: string;
+  preferences?: SalesPreferences;
 };
 
 export type StockOverview = {
@@ -250,6 +255,8 @@ export type StockOverview = {
   totals: { ready: number; on_hold: number; sold: number; deleted: number; total: number };
   last_logged_at: string | null;
   max_tracked: number;
+  /** The company's Warm allowances: what a sales number without its own preference uses in AI Review. */
+  company_tolerances?: Record<SalesPreferenceField, number>;
 };
 
 /** POST /stock/tracked/parse: an uploaded CSV or Excel file as rows of text (nothing is saved). */
@@ -541,17 +548,25 @@ export type AiModel = {
   json_mode: boolean | null; preset?: boolean; listed?: boolean; default?: boolean;
   /** 'decision': answers typed yes/no questions with probabilities (OpenRouter Decisions API); 'text': chat completions. */
   kind?: 'decision' | 'text';
+  /** When OpenRouter's price was last read; null until the first check (the seeded default model). */
+  checked_at?: string | null;
 };
+/** GET /ai/models: the AI Review model list (`presets`, default first). The super admin adds models by ID. */
 export type AiModels = { presets: AiModel[]; models: AiModel[]; default_model: string; last_model: string; error: string | null };
+/** POST /ai/models/check (super admin): OpenRouter's answer for one pasted model ID. */
+export type AiModelCheck = {
+  id: string; name?: string; available: boolean; message?: string; providers?: number; pricing?: AiPricing | null;
+  context_length?: number | null; json_mode?: boolean | null; listed?: boolean;
+};
 export type JevDirections = 'both' | 'property' | 'buyer';
 export type JevDecision = 'recommend' | 'reject' | 'unsure';
 export type JevScope = {
   source?: 'recent' | 'match'; found_from?: string; found_to?: string; custom_prompt?: string; prompt_id?: string;
-  model: string; key_id?: string; directions: JevDirections; statuses: Temperature[]; group_keys?: string[]; max_pairs: number;
+  model?: string; key_id?: string; directions: JevDirections; statuses: Temperature[]; group_keys?: string[]; max_pairs: number;
   buyer_date_from: string; buyer_date_to: string; listing_date_from: string; listing_date_to: string;
 };
 export type JevEstimate = {
-  model: string; model_label: string; group_by: GroupBy; pairs: number; available: number; capped: boolean; scan_truncated: boolean;
+  model: string; model_label: string; group_by: GroupBy; pairs: number; available: number; available_approx?: boolean; capped: boolean; scan_truncated: boolean;
   unique_inputs: number; cached: number; to_call: number; tokens_in: number; tokens_out: number;
   cost: number | null; price_varies: boolean; pricing: AiPricing | null;
   by_status: Record<Temperature, number>; by_direction: Record<Direction, number>;
@@ -582,7 +597,7 @@ export type JevResultGroup = {
   counts: Record<JevDecision | 'failed' | 'pending', number>;
 };
 export type JevResults = { run: JevRun; groups: JevResultGroup[]; total: number };
-/** POST /ai/reviews/lookup: the latest review of a pair, for the Jev badge on Match cards. */
+/** POST /ai/reviews/lookup: the latest review of a pair, for the AI badge on Match cards. */
 export type JevLookup = {
   id: number; run_id: string; buyer_entity_id: string; listing_entity_id: string; decision: JevDecision;
   override_decision: JevDecision | null; effective_decision: JevDecision; confidence: number | null; reasons: string[];

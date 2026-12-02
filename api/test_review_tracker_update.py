@@ -17,9 +17,11 @@ import ai_review
 from ai_review import ReviewScope
 from report import build_report, last_updated_at
 from matching_tracker import event_filter, rate
+from periods import shift_month
 from db import connect
 from tenant import workspace_scope
-from test_v4_features import V4Case, SALES_A, LISTING_HOUSE_B, BUYER_HOUSE
+from test_v4_features import V4Case, SALES_A, SALES_B, LISTING_HOUSE_B, BUYER_HOUSE
+from review_context import Knowledge
 from test_jev_review import JevCase, SECRET, DEEPSEEK
 
 
@@ -35,7 +37,7 @@ class ReviewPolicyTests(unittest.TestCase):
 
     def test_exhausted_credit_blocks_before_planning(self):
         conn = MagicMock()
-        conn.execute.return_value.fetchone.return_value = {'used': 40}
+        conn.execute.return_value.fetchone.return_value = {'used': 100, 'month': ai_review.credit_month()}
         with patch('ai_review.connect') as factory, patch('ai_review.current_user', return_value={'role': 'company_admin'}), patch('ai_review.plan_run') as plan:
             factory.return_value.__enter__.return_value = conn
             with self.assertRaises(HTTPException) as failure:
@@ -125,6 +127,34 @@ class StockTrackerHTTPTests(V4Case):
         self.assertEqual(empty['totals']['total'], 1)
 
 
+class SalesPreferenceHTTPTests(V4Case):
+    def test_ai_review_tolerances_per_watchlist_number(self):
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A, SALES_B]})
+        overview = self.call(self.boss, '/stock/overview')
+        self.assertEqual(overview['company_tolerances'], {'price_up_pct': 15.0, 'land_down_pct': 15.0, 'land_up_pct': 15.0,
+                                                          'building_down_pct': 15.0, 'building_up_pct': 15.0})
+        self.assertEqual(set(overview['tracked'][0]['preferences'].values()), {None})  # nothing set = the company setting
+        saved = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': '0' + SALES_A[2:], 'preferences': {'price_up_pct': 20, 'land_down_pct': 7.5}})
+        prefs = {item['phone']: item['preferences'] for item in saved['tracked']}
+        self.assertEqual((prefs[SALES_A]['price_up_pct'], prefs[SALES_A]['land_down_pct'], prefs[SALES_A]['building_up_pct']), (20.0, 7.5, None))
+        self.assertEqual(set(prefs[SALES_B].values()), {None})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'price_up_pct': 150}}, status=422)
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': '6289999999999', 'preferences': {}}, status=404)
+        self.call(self.staff, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {}}, status=403)  # company admins only
+        _, _, other = self.make_company('Other preferences')
+        self.call(other, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'price_up_pct': 30}}, status=404)
+        # Replacing the list, renaming or correcting the number keeps the preferences.
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        renamed = self.call(self.boss, '/stock/tracked/item', 'PATCH', {'original_phone': SALES_A, 'phone': SALES_B, 'label': 'Albert'})
+        self.assertEqual(renamed['tracked'][0]['preferences']['price_up_pct'], 20.0)
+        with workspace_scope(self.company['company_id']), connect() as conn:
+            self.assertEqual(Knowledge(conn).preferences, {SALES_B: {'price_up_pct': 20.0, 'land_down_pct': 7.5}})
+        cleared = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {}})
+        self.assertEqual(set(cleared['tracked'][0]['preferences'].values()), {None})
+        with workspace_scope(self.company['company_id']), connect() as conn:
+            self.assertEqual(Knowledge(conn).preferences, {})
+
+
 class CreditHTTPTests(JevCase):
     def add_key(self):
         return self.call(self.admin, '/ai/keys', 'POST', {'label': 'Credit test', 'api_key': SECRET}, owner=self.user, status=201)
@@ -136,8 +166,10 @@ class CreditHTTPTests(JevCase):
         again = self.call(self.boss, '/ai/review-runs', 'POST', payload, status=202)
         self.assertEqual(first['id'], again['id'])
         self.assertEqual(self.call(self.boss, '/ai/credits')['used'], 1)
+        # Pairs of a live run are reserved; cancelling frees them for the next starts (the credit stays used).
+        self.call(self.boss, f"/ai/review-runs/{first['id']}/cancel", 'POST')
         with workspace_scope(self.company['company_id']), connect() as conn:
-            conn.execute("UPDATE xm.app_preferences SET ai_review_credits_used=39 WHERE company_id=current_setting('xm.workspace_id')")
+            conn.execute("UPDATE xm.app_preferences SET ai_review_credits_used=99 WHERE company_id=current_setting('xm.workspace_id')")
             conn.commit()
         # Separate client cookie jars exercise two simultaneous requests for the same company.
         clients = [self.client(self.user['email'], 'isolation-user-pass') for _ in range(2)]
@@ -152,5 +184,31 @@ class CreditHTTPTests(JevCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(sorted(pool.map(start, clients)), [202, 409])
         self.assertEqual(self.call(self.boss, '/ai/credits')['remaining'], 0)
+        for run in self.call(self.boss, '/ai/review-runs')['runs']:
+            if run['status'] == 'queued':
+                self.call(self.boss, f"/ai/review-runs/{run['id']}/cancel", 'POST')
         self.call(self.admin, '/ai/review-runs', 'POST', {'model': DEEPSEEK}, owner=self.user, status=202)
-        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], 40)
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], 100)
+
+    def test_monthly_refill_without_carry_over_and_user_pair_limit(self):
+        self.seed(); self.add_key()
+        month = ai_review.credit_month()
+        self.assertEqual(ai_review.credit_month(datetime(2026, 12, 31, 17, 30, tzinfo=timezone.utc)).isoformat(), '2027-01-01')  # WIB
+        with workspace_scope(self.company['company_id']), connect() as conn:  # last month's 100 credits were all used
+            conn.execute("UPDATE xm.app_preferences SET ai_review_credits_used=100, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')",
+                         (shift_month(month, -1),))
+            conn.commit()
+        credits = self.call(self.boss, '/ai/credits')
+        self.assertEqual((credits['total'], credits['used'], credits['remaining'], credits['max_pairs']), (100, 0, 100, 100))
+        self.assertEqual(credits['resets_at'][:10], shift_month(month, 1).isoformat())
+        run = self.call(self.boss, '/ai/review-runs', 'POST', {'model': DEEPSEEK, 'max_pairs': 2000}, status=202)
+        self.assertEqual(run['payload']['max_pairs'], 100)  # company accounts cannot raise "Most pairs"
+        self.assertEqual(self.call(self.boss, '/ai/credits')['remaining'], 99)
+        with workspace_scope(self.company['company_id']), connect() as conn:
+            row = conn.execute("SELECT ai_review_credits_used AS used, ai_review_credits_month AS month, ai_review_model AS model FROM xm.app_preferences WHERE company_id=current_setting('xm.workspace_id')").fetchone()
+        self.assertEqual((row['used'], row['month']), (1, month))
+        self.assertNotEqual(row['model'], DEEPSEEK)  # only the super admin's runs change the company's model
+        self.call(self.boss, f"/ai/review-runs/{run['id']}/cancel", 'POST')  # frees its pairs for the next start
+        admin =self.call(self.admin, '/ai/review-runs', 'POST', {'model': DEEPSEEK, 'max_pairs': 2000}, owner=self.user, status=202)
+        self.assertEqual(admin['payload']['max_pairs'], 2000)
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], 1)

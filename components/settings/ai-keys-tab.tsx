@@ -153,7 +153,7 @@ function UsdRatePanel() {
   }
 
   return (
-    <Panel title="Exchange rate for costs" description="OpenRouter bills in US dollars. Set the exchange rate to show Jev costs in rupiah.">
+    <Panel title="Exchange rate for costs" description="OpenRouter bills in US dollars. Set the exchange rate to show AI Review costs in rupiah.">
       <div className="flex flex-wrap items-end gap-3">
         <TextField className="w-56" value={draft ?? String(rate)} onChange={setDraft} inputMode="decimal" isDisabled={!ready || saving}>
           <Label>1 USD = Rp</Label>

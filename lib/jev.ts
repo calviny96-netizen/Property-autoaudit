@@ -1,6 +1,6 @@
 import type { AiModel, AiPricing, JevDecision, JevRunStatus } from '@/lib/types';
 
-/* Labels and number formats of AI Review (UI English; Jev's own reasons stay Indonesian). */
+/* Labels and number formats of AI Review (UI English; the AI's own reasons stay Indonesian). */
 
 export const DECISION_LABELS: Record<JevDecision, string> = { recommend: 'Recommended', reject: 'Rejected', unsure: 'Unsure' };
 export const DECISION_SYMBOLS: Record<JevDecision, string> = { recommend: '✓', reject: '✗', unsure: '?' };
@@ -38,13 +38,19 @@ export function priceText(pricing: AiPricing | null | undefined, rate = DEFAULT_
   return `${per(pricing.prompt)} in · ${per(pricing.completion)} out per 1M tokens`;
 }
 
+/** A review's title as the viewer may see it: company accounts see "AI Review", never the model behind it. */
+export function reviewTitle(review: { model?: string | null; model_label?: string | null }, technical: boolean) {
+  if (review.model === 'external') return review.model_label || 'External AI Review';
+  return technical && review.model_label ? review.model_label : 'AI Review';
+}
+
 export function modelName(model: Pick<AiModel, 'id' | 'name'> | undefined, id: string) {
   return model?.name ?? id;
 }
 
 export const percent = (value: number | null | undefined) => (value === null || value === undefined ? '—' : `${Math.round(value * 100)}%`);
 
-/** Text split into plain and highlighted pieces for Jev's evidence phrases (case and spacing tolerant). */
+/** Text split into plain and highlighted pieces for the AI's evidence phrases (case and spacing tolerant). */
 export function highlightPieces(text: string, phrases: readonly string[] | undefined) {
   const spans: [number, number][] = [];
   for (const phrase of phrases ?? []) {

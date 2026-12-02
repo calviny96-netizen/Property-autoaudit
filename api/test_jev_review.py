@@ -1,4 +1,4 @@
-"""Jev review over real HTTP + PostgreSQL with a fake OpenRouter (no network, no real API key)."""
+"""AI Review over real HTTP + PostgreSQL with a fake OpenRouter (no network, no real API key)."""
 import io
 import json
 import os
@@ -7,6 +7,7 @@ import stat
 import tempfile
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -16,7 +17,7 @@ from pypdf import PdfReader
 import ai_keys
 import ai_review
 from db import connect
-from test_v4_features import V4Case
+from test_v4_features import BUYER_HOUSE, LISTING_HOUSE_A, SALES_A, V4Case
 
 SECRET = 'sk-or-v1-0123456789abcdefXY12'
 OTHER_SECRET = 'sk-or-v1-fedcba9876543210ZZ99'
@@ -35,6 +36,25 @@ MODELS = [
     {'id': 'acme/painter', 'name': 'Acme Painter', 'pricing': {'prompt': '0.00001', 'completion': '0.00004'},
      'architecture': {'modality': 'text->image', 'output_modalities': ['image']}},
 ]
+
+
+def model_endpoints(model):
+    """OpenRouter's GET /models/{id}/endpoints for the fake catalogue: one endpoint per model, 404 for others."""
+    found = next((m for m in MODELS if m['id'] == model), None)
+    if not found:
+        return 404, {'error': {'code': 404, 'message': 'No model'}}
+    endpoint = {'name': 'Fake provider', 'context_length': found.get('context_length'), 'pricing': found['pricing'],
+                'supported_parameters': found.get('supported_parameters', []), 'status': 0}
+    return 200, {'data': {'id': model, 'name': found['name'], 'architecture': found['architecture'], 'endpoints': [endpoint]}}
+
+
+def list_model(model, name=None, prompt=None, completion=None, json_mode=True):
+    """Put a model on the AI Review model list directly (as the super admin's "Add to model list" would)."""
+    with connect() as conn:
+        conn.execute('''INSERT INTO xm.ai_review_models(id,name,prompt_price,completion_price,json_mode,checked_at)
+          VALUES (%s,%s,%s,%s,%s,now()) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,prompt_price=EXCLUDED.prompt_price,
+          completion_price=EXCLUDED.completion_price,json_mode=EXCLUDED.json_mode''', (model, name or model, prompt, completion, json_mode))
+        conn.commit()
 
 
 def block(message, title):
@@ -81,10 +101,8 @@ class FakeOpenRouter:
     def __call__(self, method, url, headers=None, payload=None, timeout=60):
         with self.lock:
             self.calls.append({'method': method, 'url': url, 'headers': dict(headers or {}), 'payload': payload, 'timeout': timeout})
-        if url == ai_review.MODELS_URL:
-            return 200, {'data': [m for m in MODELS if 'decisions' not in m['architecture'].get('output_modalities', [])]}
-        if url == ai_review.DECISION_MODELS_URL:
-            return 200, {'data': [m for m in MODELS if 'decisions' in m['architecture'].get('output_modalities', [])]}
+        if url.startswith(ai_review.OPENROUTER + '/models/') and url.endswith('/endpoints'):
+            return model_endpoints(url[len(ai_review.OPENROUTER + '/models/'):-len('/endpoints')])
         if url == ai_review.DECISIONS_URL:
             return self.decide(payload)
         assert url == ai_review.CHAT_URL, url
@@ -105,10 +123,31 @@ class JevCase(V4Case):
                      patch('ai_review._sleep', lambda seconds: None)):
             item.start()
             self.addCleanup(item.stop)
-        ai_review._models_cache.update(at=0.0, models=None, error=None)
+        self.addCleanup(self.clear_model_list)
+        # The fixtures are posted on fixed days: review every posting date unless a test narrows it.
+        self.call(self.admin, '/company/settings', 'PUT', {'matching_filter_defaults': {'buyer_period': 'all', 'listing_period': 'all'}},
+                  owner=self.user)
+        list_model(DEEPSEEK, 'DeepSeek V4.1 Flash', 0.0000002, 0.0000008)
+        list_model('acme/plain-model', 'Acme Plain', 0.000001, 0.000002, json_mode=False)
+        list_model('typesafe/jev-router', 'Jev Router')  # a router: price varies
 
-    def add_key(self, client=None, label='Main key', secret=SECRET, **extra):
-        return self.call(client or self.boss, '/ai/keys', 'POST', {'label': label, 'api_key': secret, **extra}, status=201)
+    @staticmethod
+    def clear_model_list():
+        with connect() as conn:
+            conn.execute('DELETE FROM xm.ai_review_models WHERE id<>%s', (ai_review.DEFAULT_MODEL,))
+            conn.commit()
+
+    def add_key(self, label='Main key', secret=SECRET, **extra):
+        """Only the platform admin (super admin) manages the company's OpenRouter keys."""
+        return self.call(self.admin, '/ai/keys', 'POST', {'label': label, 'api_key': secret, **extra}, owner=self.user, status=201)
+
+    def progress(self, client, path, payload):
+        """POST with "Accept: application/x-ndjson": the progress lines of an estimate or a start."""
+        request = urllib.request.Request(self.base + path, data=json.dumps(payload).encode(), method='POST',
+                                         headers={'Content-Type': 'application/json', 'Accept': 'application/x-ndjson'})
+        with client.open(request, timeout=60) as response:
+            self.assertEqual(response.headers['Content-Type'], 'application/x-ndjson')
+            return [json.loads(line) for line in response.read().decode().splitlines() if line.strip()]
 
     def work(self, limit=50):
         for _ in range(limit):
@@ -124,10 +163,10 @@ class KeyTests(JevCase):
     def test_key_crud_encryption_masking_and_member_403(self):
         first = self.add_key()
         self.assertEqual((first['last4'], first['masked'], first['is_default'], first['provider']), ('XY12', '••••XY12', True, 'openrouter'))
-        self.assertEqual(first['created_by_name'], 'Admin V4')
+        self.assertTrue(first['created_by_name'])
         second = self.add_key(label='Backup', secret=OTHER_SECRET)
         self.assertFalse(second['is_default'])
-        listed = self.call(self.boss, '/ai/keys')
+        listed = self.call(self.admin, '/ai/keys', owner=self.user)
         text = json.dumps(listed)
         for secret in (SECRET, OTHER_SECRET):
             self.assertNotIn(secret, text)
@@ -137,12 +176,15 @@ class KeyTests(JevCase):
         self.assertNotIn(SECRET, row['secret_encrypted'])
         self.assertEqual(ai_keys.decrypt(row['secret_encrypted']), SECRET)
         # Default moves; deleting the default promotes another key.
-        keys = self.call(self.boss, f"/ai/keys/{second['id']}/default", 'POST')['keys']
+        keys = self.call(self.admin, f"/ai/keys/{second['id']}/default", 'POST', owner=self.user)['keys']
         self.assertEqual([k['id'] for k in keys if k['is_default']], [second['id']])
-        keys = self.call(self.boss, f"/ai/keys/{second['id']}", 'DELETE')['keys']
+        keys = self.call(self.admin, f"/ai/keys/{second['id']}", 'DELETE', owner=self.user)['keys']
         self.assertEqual([(k['id'], k['is_default']) for k in keys], [(first['id'], True)])
-        self.call(self.boss, '/ai/keys', 'POST', {'label': 'x', 'api_key': 'has spaces in it'}, status=422)
-        # Members get 403 on every Jev endpoint, reads included, and do not get the menu permission.
+        self.call(self.admin, '/ai/keys', 'POST', {'label': 'x', 'api_key': 'has spaces in it'}, owner=self.user, status=422)
+        # Company admins use AI Review but never see or change the keys.
+        self.call(self.boss, '/ai/keys', status=403)
+        self.call(self.boss, '/ai/keys', 'POST', {'label': 'm', 'api_key': SECRET}, status=403)
+        # Members get 403 on every AI Review endpoint, reads included, and do not get the menu permission.
         for path, method, body in (('/ai/keys', 'GET', None), ('/ai/keys', 'POST', {'label': 'm', 'api_key': SECRET}),
                                    (f"/ai/keys/{first['id']}", 'DELETE', None), ('/ai/models', 'GET', None),
                                    ('/ai/review-runs/estimate', 'POST', {}), ('/ai/review-runs', 'GET', None),
@@ -151,10 +193,10 @@ class KeyTests(JevCase):
         self.assertTrue(self.call(self.boss, '/company/settings')['permissions']['jev_review'])
         self.assertFalse(self.call(self.staff, '/company/settings')['permissions']['jev_review'])
         # Another company never sees or touches these keys.
-        _, _, other = self.make_company('Other AI')
-        self.assertEqual(self.call(other, '/ai/keys')['keys'], [])
-        self.call(other, f"/ai/keys/{first['id']}", 'DELETE', status=404)
-        self.call(other, f"/ai/keys/{first['id']}/default", 'POST', status=404)
+        _, other_user, _ = self.make_company('Other AI')
+        self.assertEqual(self.call(self.admin, '/ai/keys', owner=other_user)['keys'], [])
+        self.call(self.admin, f"/ai/keys/{first['id']}", 'DELETE', owner=other_user, status=404)
+        self.call(self.admin, f"/ai/keys/{first['id']}/default", 'POST', owner=other_user, status=404)
 
     def test_secret_file_is_created_once_with_owner_only_permissions(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XM_SECRET_KEY': ''}), \
@@ -172,27 +214,54 @@ class KeyTests(JevCase):
 
 
 class ModelTests(JevCase):
-    def test_models_are_text_only_with_pinned_presets_and_cached(self):
+    def test_model_list_default_first_and_no_catalogue_download(self):
         data = self.call(self.boss, '/ai/models')
-        self.assertEqual([p['id'] for p in data['presets']],
-                         ['typesafe/jev-1.13', 'typesafe/jev-1.14', '~typesafe/jev-latest', 'typesafe/jev-router', DEEPSEEK,
-                          'meta/muse-spark-1.3-contributor'])
-        self.assertEqual([p['name'] for p in data['presets']], ['Jev 1.13', 'Jev 1.14', 'Jev Latest',
-                         'Jev Router (text model that picks a model for you)', 'DeepSeek V4.1 Flash', 'Muse Spark 1.3 Contributor'])
-        jev113, jev114, latest, router, deepseek, muse = data['presets']
-        self.assertEqual((jev113['default'], jev113['listed'], jev113['kind'], jev113['pricing']),
-                         (True, True, 'decision', {'prompt': 0.00000004, 'completion': 0.0}))
-        self.assertEqual((jev114['kind'], latest['kind'], router['kind'], deepseek['kind']), ('decision', 'decision', 'text', 'text'))
-        self.assertEqual((latest['default'], latest['listed'], latest['price_varies'], latest['pricing']), (False, False, True, None))
-        self.assertTrue(router['listed'] and router['price_varies'])  # -1 pricing: varies
+        self.assertEqual([p['id'] for p in data['presets']], [ai_review.DEFAULT_MODEL, 'acme/plain-model', DEEPSEEK, 'typesafe/jev-router'])
+        glm, plain, deepseek, router = data['presets']
+        self.assertEqual((glm['name'], glm['default'], glm['listed'], glm['kind']), ('GLM 5.3 Flash', True, True, 'text'))
         self.assertEqual(deepseek['pricing'], {'prompt': 0.0000002, 'completion': 0.0000008})
-        self.assertFalse(muse['listed'])
-        self.assertEqual([m['id'] for m in data['models']], ['acme/plain-model', DEEPSEEK, 'typesafe/jev-router', 'typesafe/jev-1.13'])
-        self.assertEqual((data['default_model'], data['last_model'], data['error']), ('z-ai/glm-5.3-flash', 'z-ai/glm-5.3-flash', None))
-        self.call(self.boss, '/ai/models')
-        self.assertEqual(len(self.fake.calls), 2)  # one hour cache (text list + decisions list)
-        self.call(self.boss, '/ai/models?refresh=true')
-        self.assertEqual(len(self.fake.calls), 4)
+        self.assertEqual((plain['json_mode'], router['price_varies'], router['pricing']), (False, True, None))
+        self.assertEqual((data['models'], data['default_model'], data['last_model'], data['error']),
+                         ([], ai_review.DEFAULT_MODEL, ai_review.DEFAULT_MODEL, None))
+        # Opening the page never downloads the OpenRouter catalogue (the default's price check runs in the background).
+        self.assertFalse([c for c in self.fake.calls if c['url'].endswith('/models') or 'output_modalities' in c['url']])
+
+    def test_super_admin_checks_then_adds_and_removes_a_model(self):
+        model = 'acme/fresh-model'
+        MODELS.append({'id': model, 'name': 'Acme: Fresh Model', 'context_length': 64000,
+                       'pricing': {'prompt': '0.0000003', 'completion': '0.0000009'},
+                       'architecture': {'output_modalities': ['text']}, 'supported_parameters': ['response_format']})
+        self.addCleanup(MODELS.pop)
+        # Company admins and members choose from the list but never change it.
+        for client in (self.boss, self.staff):
+            self.call(client, '/ai/models/check', 'POST', {'id': model}, status=403)
+            self.call(client, '/ai/models', 'POST', {'id': model}, status=403)
+        missing = self.call(self.admin, '/ai/models/check', 'POST', {'id': 'acme/nothing'})
+        self.assertEqual((missing['available'], 'no model with this ID' in missing['message']), (False, True))
+        for unusable in ('typesafe/jev-1.13', 'acme/painter'):  # decisions or images: AI Review needs text answers
+            self.assertFalse(self.call(self.admin, '/ai/models/check', 'POST', {'id': unusable})['available'])
+            self.call(self.admin, '/ai/models', 'POST', {'id': unusable}, status=400)
+        self.call(self.admin, '/ai/models/check', 'POST', {'id': 'not a model id'}, status=422)
+        checked = self.call(self.admin, '/ai/models/check', 'POST', {'id': 'https://openrouter.ai/' + model})  # a pasted link
+        self.assertEqual((checked['id'], checked['name'], checked['available'], checked['listed'], checked['providers']),
+                         (model, 'Fresh Model', True, False, 1))
+        self.assertEqual((checked['pricing'], checked['context_length'], checked['json_mode']),
+                         ({'prompt': 0.0000003, 'completion': 0.0000009}, 64000, True))
+        self.assertEqual([c['url'] for c in self.fake.calls][-1], ai_review.OPENROUTER + f'/models/{model}/endpoints')
+        added = self.call(self.admin, '/ai/models', 'POST', {'id': model}, status=201)
+        self.assertEqual((added['id'], added['name'], added['listed'], added['default']), (model, 'Fresh Model', True, False))
+        self.assertTrue(self.call(self.admin, '/ai/models/check', 'POST', {'id': model})['listed'])
+        self.assertIn(model, [p['id'] for p in self.call(self.boss, '/ai/models')['presets']])
+        self.seed()
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': model})['model'], model)
+        # Removing: never the default; runs need a listed model.
+        self.call(self.boss, f'/ai/models/{model}', 'DELETE', status=403)
+        self.call(self.admin, f'/ai/models/{ai_review.DEFAULT_MODEL}', 'DELETE', status=400)
+        self.call(self.admin, f'/ai/models/{model}', 'DELETE', status=204)
+        self.call(self.admin, f'/ai/models/{model}', 'DELETE', status=404)
+        self.assertNotIn(model, [p['id'] for p in self.call(self.boss, '/ai/models')['presets']])
+        refused = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': model}, status=400)
+        self.assertIn('model list', refused['detail'])
 
 
 class RunTests(JevCase):
@@ -211,14 +280,29 @@ class RunTests(JevCase):
         self.assertEqual((one['pairs'], one['available'], one['capped']), (2, 3, True))
         only = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'property', 'group_keys': ['~ Andi']})
         self.assertEqual(only['pairs'], 2)
-        alias = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': '~typesafe/jev-latest'})
-        self.assertEqual((alias['price_varies'], alias['cost']), (True, None))
+        router = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': 'typesafe/jev-router'})
+        self.assertEqual((router['price_varies'], router['cost']), (True, None))
+        self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': 'acme/not-listed'}, status=400)
+        # The streamed estimate (what the super admin's "Estimate cost" reads) ends with the same estimate.
+        lines = self.progress(self.boss, '/ai/review-runs/estimate', {'model': DEEPSEEK})
+        self.assertEqual((lines[0], lines[-1]['progress'], lines[-1]['estimate']['pairs']), ({'progress': 0}, 100, 6))
         self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': 'bad model id'}, status=422)
         self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'max_pairs': 2001}, status=422)
 
-        run = self.start(statuses=['hot', 'warm', 'custom'])
+        # "Start AI Review" streams the counting progress, then the new run.
+        request_id = '6f1d3c1e-8a52-4b7e-9c11-3f7a2b9d0e41'
+        lines = self.progress(self.boss, '/ai/review-runs', {'model': DEEPSEEK, 'statuses': ['hot', 'warm', 'custom'], 'request_id': request_id})
+        progress = [line['progress'] for line in lines]
+        self.assertEqual((progress[0], progress[-1], progress, 'error' in lines[-1]), (0, 100, sorted(progress), False))
+        run = lines[-1]['run']
         self.assertEqual((run['status'], run['total'], run['pending'], run['key_id']), ('queued', 6, 6, key['id']))
-        self.assertEqual(self.call(self.boss, '/ai/models')['last_model'], DEEPSEEK)
+        # The same request again (a retried click) returns that run instead of starting another one.
+        self.assertEqual(self.progress(self.boss, '/ai/review-runs', {'model': DEEPSEEK, 'request_id': request_id})[-1]['run']['id'], run['id'])
+        nothing = self.progress(self.boss, '/ai/review-runs', {'model': DEEPSEEK, 'buyer_date_from': '2001-01-01', 'buyer_date_to': '2001-01-02',
+                                                               'listing_date_from': '2001-01-01', 'listing_date_to': '2001-01-02'})
+        self.assertEqual((nothing[-1]['status'], 'Nothing to review' in nothing[-1]['error']), (400, True))
+        # Company accounts do not choose the model: their runs leave the company's last model (the super admin's pick) alone.
+        self.assertEqual(self.call(self.boss, '/ai/models')['last_model'], ai_review.DEFAULT_MODEL)
         self.work()
         done = self.call(self.boss, f"/ai/review-runs/{run['id']}")
         self.assertEqual((done['status'], done['done'], done['failed'], done['pending']), ('completed', 6, 0, 0))
@@ -231,11 +315,14 @@ class RunTests(JevCase):
         self.assertTrue(call['headers']['HTTP-Referer'] and call['headers']['X-Title'])
         self.assertEqual((call['payload']['model'], call['payload']['temperature'], call['payload']['response_format']),
                          (DEEPSEEK, 0, {'type': 'json_object'}))
+        self.assertEqual(call['payload']['reasoning'], {'effort': 'low'})  # bounded thinking: no more empty answers
         self.assertEqual(call['timeout'], 60)
         prompt = call['payload']['messages']
         self.assertEqual(prompt[0]['role'], 'system')
         self.assertIn('Purpose first', prompt[0]['content'])
         self.assertIn('Surat Ijo', prompt[0]['content'])
+        self.assertNotIn('Jev', prompt[0]['content'])
+        self.assertIn('COMPANY KNOWLEDGE', prompt[1]['content'])  # location table, distances and glossary of the company
         for sent in chats:  # signatures (names and phone numbers) stay out of the prompt
             self.assertNotIn('081234567890', sent['payload']['messages'][1]['content'])
             self.assertNotIn('6282233744657', sent['payload']['messages'][1]['content'])
@@ -264,8 +351,28 @@ class RunTests(JevCase):
         self.assertEqual(self.call(other, '/ai/reviews/lookup', 'POST', {'pairs': [
             {'buyer_entity_id': house['buyer_entity_id'], 'listing_entity_id': house['listing_entity_id']}]})['reviews'], [])
 
+    def test_watchlist_preference_reaches_the_prompt_without_the_phone(self):
+        # Prompt review-v4: the listing's sales (Sari, on the watchlist) prefers 25 % over the budget; other pairs keep the company's 15 %.
+        self.seed()
+        self.add_key()
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'price_up_pct': 25}})
+        self.start(directions='buyer')
+        self.work()
+        contents = [chat['payload']['messages'][1]['content'] for chat in self.fake.chats()]
+        sari = [content for content in contents if 'LT 105' in content]
+        self.assertEqual(len(sari), 1)
+        self.assertIn("Tolerances (preference of the listing's sales): price up to 25 % above the budget ceiling", sari[0])
+        others = [content for content in contents if 'LT 105' not in content]
+        self.assertTrue(others)
+        for content in others:
+            self.assertIn('Tolerances (company setting): price up to 15 % above the budget ceiling', content)
+        for content in contents:
+            self.assertNotIn(SALES_A, content)
+
     def test_alias_model_is_sent_unchanged_and_needs_a_key(self):
         self.seed()
+        list_model('~typesafe/jev-latest', 'Jev Latest')  # decision models only come from older lists
         self.call(self.boss, '/ai/review-runs', 'POST', {'model': '~typesafe/jev-latest'}, status=400)  # no key yet
         self.add_key()
         run = self.start(model='~typesafe/jev-latest', directions='buyer')
@@ -287,8 +394,10 @@ class RunTests(JevCase):
     def test_decision_model_request_mapping_and_pdf(self):
         self.seed()
         self.add_key()
+        list_model('typesafe/jev-1.13', 'Jev 1.13', 0.00000004, 0.0)  # decision models only come from older lists
         estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': 'typesafe/jev-1.13'})
-        self.assertEqual((estimate['model_kind'], estimate['tokens_out'], estimate['prompt_version']), ('decision', 0, 'jev-d1'))
+        self.assertEqual((estimate['model_kind'], estimate['tokens_out'], estimate['prompt_version']),
+                         ('decision', 0, ai_review.DECISION_PROMPT_VERSION))
         self.assertGreater(estimate['tokens_in'], 0)
         self.assertAlmostEqual(estimate['cost'], estimate['tokens_in'] * 0.00000004, places=6)
         run = self.start(model='typesafe/jev-1.13')
@@ -340,13 +449,22 @@ class RunTests(JevCase):
             self.assertEqual((item['status'], item['decision'], item['reasons']), ('done', 'unsure', []))
             self.assertIn('Invalid answer from the model: not valid JSON', item['error'])
             self.assertIn('Sure! The pair looks good.', item['error'])
-        # Wrong fields are invalid too, and an invalid answer is never reused from the cache.
+        # Reviewed pairs (unsure ones included) are not offered again; an invalid answer is never reused as a cached answer.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'})['pairs'], 0)
+        with connect() as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM xm.ai_reviews WHERE run_id=%s AND error IS NULL", (run['id'],)).fetchone())
+        # Wrong fields are invalid too (another company with the same messages).
+        _, user, boss = self.make_company('Other invalid')
+        self.call(self.admin, '/company/settings', 'PUT', {'matching_filter_defaults': {'buyer_period': 'all', 'listing_period': 'all'}}, owner=user)
+        self.call(self.admin, '/ai/keys', 'POST', {'label': 'Other', 'api_key': SECRET}, owner=user, status=201)
+        self.process(self.upload(user, messages=[(BUYER_HOUSE, '~ Rina'), (LISTING_HOUSE_A, '~ Andi')], agent='Caesar'))
         self.fake.chat = lambda payload: completion(json.dumps({'decision': 'maybe', 'confidence': 2, 'reasons': ['x']}))
-        again = self.start(directions='buyer')
+        again = self.call(boss, '/ai/review-runs', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'}, status=202)
         self.work()
-        items = [i for g in self.call(self.boss, f"/ai/review-runs/{again['id']}/results")['groups'] for i in g['items']]
+        items = [i for g in self.call(boss, f"/ai/review-runs/{again['id']}/results")['groups'] for i in g['items']]
+        self.assertTrue(items)
         self.assertTrue(all('"decision" must be' in item['error'] for item in items))
-        self.assertTrue(all(not item['cached'] for item in items if item['cost']))
+        self.assertTrue(all(not item['cached'] for item in items))
 
     def test_401_stops_the_run_with_a_clear_error(self):
         self.seed()

@@ -166,7 +166,7 @@ export default function StockPage(_props: { navigate?: Navigate }) {
       )}
 
       <SalesListingsModal state={listings} phone={viewing?.phone ?? ''} name={viewing ? salesName(viewing) : ''} />
-      <TrackedEditor state={editor} current={tracked} onSaved={() => { setTick((value) => value + 1); refresh(); }} />
+      <TrackedEditor state={editor} current={tracked} companyTolerances={overview.data?.company_tolerances} onSaved={() => { setTick((value) => value + 1); refresh(); }} />
     </div>
   );
 }

@@ -6,10 +6,10 @@ import { ArrowRight, Ban, FileArchive, FileText, RefreshCw, Undo2 } from 'lucide
 import {
   Collapsible, DetailList, EmptyState, ErrorNotice, IdChip, Notice, PageHeader, Panel, ReasonList, SkeletonList, StatusBadge,
 } from '@/components/app/primitives';
-import { DecisionBadge } from '@/components/jev/jev-badge';
+import { DecisionBadge } from '@/components/ai-review/jev-badge';
 import { errorMessage } from '@/lib/api';
 import { countLabel, dateTime, number, prettyRange, todayWib } from '@/lib/format';
-import { DECISION_LABELS, DECISION_STYLES, DECISION_SYMBOLS, RUN_STATUS_COLORS, RUN_STATUS_LABELS, highlightPieces, isActiveRun, percent } from '@/lib/jev';
+import { DECISION_LABELS, DECISION_STYLES, DECISION_SYMBOLS, RUN_STATUS_COLORS, RUN_STATUS_LABELS, highlightPieces, isActiveRun, percent, reviewTitle } from '@/lib/jev';
 import { useUsdPricing } from '@/lib/usd-rate';
 import type { Direction, JevDecision, JevResultGroup, JevResults, JevReview, JevRun } from '@/lib/types';
 import { useData } from '@/lib/use-data';
@@ -31,7 +31,7 @@ function countFor(run: JevRun, filter: Filter) {
   return run[filter];
 }
 
-/** One review run: progress, cost, Jev's verdicts per sender / sales contact, overrides and the Jev-approved export. */
+/** One review run: progress, cost, the AI's verdicts per sender / sales contact, overrides and the AI-approved export. */
 export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?: number; onBack: () => void }) {
   const { usd } = useUsdPricing();
   const api = useApi();
@@ -68,7 +68,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
     setCancelling(true);
     try {
       summary.setData(await api.post<JevRun>(`/ai/review-runs/${runId}/cancel`));
-      toast('Review cancelled', { description: 'Pairs Jev already answered stay in the results.' });
+      toast('Review cancelled', { description: 'Pairs the AI already answered stay in the results.' });
     } catch (reason) { toast.danger(errorMessage(reason, 'The review could not be cancelled.')); } finally { setCancelling(false); }
   }
 
@@ -78,7 +78,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
       const blob = await api.file(`/ai/review-runs/${runId}/export?output=${output}`);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      const filename = run?.model === 'external' ? 'External-Review-Approved' : 'Jev-Approved';
+      const filename = run?.model === 'external' ? 'External-Review-Approved' : 'AI-Approved';
       link.href = url; link.download = `${filename}-${todayWib()}.${output === 'grouped' ? 'zip' : 'pdf'}`; link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       toast.success(output === 'grouped' ? 'ZIP with one PDF per person downloaded' : 'PDF downloaded');
@@ -103,12 +103,12 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
   return (
     <div className="space-y-6">
       <PageHeader back={{ label: reviewId ? 'Matching history' : 'All AI Reviews', onPress: onBack }} title="AI Review"
-        description={run ? `${run.model_label} · started ${dateTime(run.created_at)}${run.created_by_name ? ` by ${run.created_by_name}` : ''}` : undefined}
+        description={run ? `${reviewTitle(run, technical)} · started ${dateTime(run.created_at)}${run.created_by_name ? ` by ${run.created_by_name}` : ''}` : undefined}
         actions={run && (
           <>
             {active && <Button variant="danger-soft" isPending={cancelling} onPress={cancel}><Ban className="size-4" aria-hidden="true" />Cancel review</Button>}
             <Button isDisabled={!run.recommend || !!exporting} isPending={exporting === 'grouped'} onPress={() => void exportApproved('grouped')}>
-              <FileArchive className="size-4" aria-hidden="true" />{external ? 'Export recommended pairs' : 'Export Jev-approved'}
+              <FileArchive className="size-4" aria-hidden="true" />{external ? 'Export recommended pairs' : 'Export AI-approved'}
             </Button>
             <Button variant="secondary" isDisabled={!run.recommend || !!exporting} isPending={exporting === 'single'} onPress={() => void exportApproved('single')}>
               <FileText className="size-4" aria-hidden="true" />One PDF
@@ -143,7 +143,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
             </div>
             <Collapsible title="What was reviewed" description={`${countLabel(run.total, 'pair')} · ${number(run.cached)} reused answers`}>
               <DetailList columns={2} items={[
-                { label: 'Model', value: <span>{run.model_label} <span className="font-mono text-caption text-muted">{run.model}</span></span> },
+                ...(technical ? [{ label: 'Model', value: <span>{run.model_label} <span className="font-mono text-caption text-muted">{run.model}</span></span> }] : []),
                 ...(technical && !external ? [{ label: 'API key', value: run.key_label ? `${run.key_label} ${run.key_masked ?? ''}` : 'Deleted' }] : []),
                 { label: 'Directions', value: payload.directions === 'both' ? 'Both directions' : DIRECTION_TITLES[(payload.directions ?? 'buyer') as Direction] },
                 { label: 'Pair statuses', value: statuses },
@@ -153,11 +153,11 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
                   { label: 'Listings posted', value: dates(payload.listing_date_from, payload.listing_date_to) },
                 ]),
                 { label: 'People', value: payload.group_keys ? countLabel(payload.group_keys.length, 'selected person', 'selected people') : 'Everyone' },
-                ...(!external ? [{ label: 'Prompt version', value: run.prompt_version }] : []),
+                ...(technical && !external ? [{ label: 'Prompt version', value: run.prompt_version }] : []),
               ]} />
             </Collapsible>
-            {!external && <Collapsible title="Prompt used" description="Instructions saved when this review started.">
-              {technical && <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs">{run.prompt_version.startsWith('jev-d') ? (payload.decision_questions ? JSON.stringify(payload.decision_questions, null, 2) : 'Standard prompt snapshot unavailable for this older run.') : payload.system_prompt ?? 'Standard prompt snapshot unavailable for this older run.'}</pre>}
+            {!external && technical && <Collapsible title="Prompt used" description="Instructions saved when this review started.">
+              <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs">{run.prompt_version.startsWith('jev-d') ? (payload.decision_questions ? JSON.stringify(payload.decision_questions, null, 2) : 'Standard prompt snapshot unavailable for this older run.') : payload.system_prompt ?? 'Standard prompt snapshot unavailable for this older run.'}</pre>
               <p className="mt-3 whitespace-pre-wrap break-words text-sm">{payload.custom_prompt || 'Standard instructions; no additional custom prompt.'}</p>
             </Collapsible>}
           </div>
@@ -165,7 +165,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
       )}
 
       {run && (
-        <section aria-label={external ? 'External review results' : "Jev's results"} className="space-y-4">
+        <section aria-label={external ? 'External review results' : 'AI Review results'} className="space-y-4">
           <fieldset aria-label="Show" className="xm-scroll-x -mx-4 flex min-w-0 gap-2 border-0 px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
             {FILTERS.map((item) => {
               const on = filter === item.id;
@@ -179,7 +179,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
           <ErrorNotice message={results.error} onRetry={results.reload} />
           {results.loading && !results.data && <SkeletonList rows={3} />}
           {results.data && results.data.groups.length === 0 && (
-            <EmptyState compact title={active ? 'Jev is still working' : 'Nothing here'} description={active ? 'Answers appear here as AI Reviews the pairs.' : 'No pair has this result.'} />
+            <EmptyState compact title={active ? 'The AI is still working' : 'Nothing here'} description={active ? 'Answers appear here as AI Reviews the pairs.' : 'No pair has this result.'} />
           )}
           {results.data?.groups.map((group, index) => (
             <GroupSection key={`${filter}:${group.key}`} group={group} reviewId={reviewId} defaultOpen={!reviewId && index === 0} active={active} onUpdated={updated} />
@@ -265,7 +265,7 @@ function ReviewCard({ item, active, onUpdated, focused }: { item: JevReview; foc
     setBusy(decision ?? 'reset');
     try {
       onUpdated(await api.put<JevReview>(`/ai/reviews/${item.id}/override`, { decision }));
-      toast.success(decision ? `Marked as ${DECISION_LABELS[decision].toLowerCase()}` : 'Back to Jev’s decision',
+      toast.success(decision ? `Marked as ${DECISION_LABELS[decision].toLowerCase()}` : 'Back to the AI’s decision',
         { description: 'Applies to this pair in both directions.' });
     } catch (reason) { toast.danger(errorMessage(reason, 'The decision could not be changed.')); } finally { setBusy(''); }
   }
@@ -275,7 +275,7 @@ function ReviewCard({ item, active, onUpdated, focused }: { item: JevReview; foc
       <div className="flex flex-wrap items-center gap-2">
         <DecisionBadge decision={item.effective_decision} status={item.status} pendingLabel={active ? 'Waiting' : 'Not reviewed'} />
         {done && item.confidence !== null && <span className="text-sm text-muted">Confidence <strong className="font-semibold text-foreground tabular-nums">{percent(item.confidence)}</strong></span>}
-        {item.override_decision && <Chip size="sm" variant="soft" color="accent">Set by {item.override_by_name ?? 'an admin'}{item.decision ? ` · Jev: ${DECISION_LABELS[item.decision]}` : ''}</Chip>}
+        {item.override_decision && <Chip size="sm" variant="soft" color="accent">Set by {item.override_by_name ?? 'an admin'}{item.decision ? ` · AI: ${DECISION_LABELS[item.decision]}` : ''}</Chip>}
         {item.cached && done && <span className="text-caption text-muted">Reused answer</span>}
         <span className="ml-auto flex items-center gap-1.5 text-caption text-muted">Rules <StatusBadge status={item.engine_status} size="sm" explain={false} /></span>
       </div>
@@ -290,12 +290,12 @@ function ReviewCard({ item, active, onUpdated, focused }: { item: JevReview; foc
         </div>
       </div>
       {!!item.reasons.length && (
-        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-foreground/90" lang="id" aria-label="Jev's reasons">
+        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-foreground/90" lang="id" aria-label="The AI's reasons">
           {item.reasons.map((reason, index) => <li key={index}>{reason}</li>)}
         </ul>
       )}
       {!!item.issues.length && (
-        <ul className="mt-2 space-y-1 text-sm" lang="id" aria-label="Jev's notes to check">
+        <ul className="mt-2 space-y-1 text-sm" lang="id" aria-label="The AI's notes to check">
           {item.issues.map((issue, index) => <li key={index}><span className="font-semibold text-warning-soft-foreground">Check: </span>{issue}</li>)}
         </ul>
       )}
@@ -331,7 +331,7 @@ function ReviewCard({ item, active, onUpdated, focused }: { item: JevReview; foc
             );
           })}
           {item.override_decision && (
-            <Button size="sm" variant="tertiary" isDisabled={!!busy} isPending={busy === 'reset'} onPress={() => void override(null)}><Undo2 className="size-4" aria-hidden="true" />Use Jev’s decision</Button>
+            <Button size="sm" variant="tertiary" isDisabled={!!busy} isPending={busy === 'reset'} onPress={() => void override(null)}><Undo2 className="size-4" aria-hidden="true" />Use the AI’s decision</Button>
           )}
         </div>
       )}

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 from db import connect
 from tenant import workspace_scope
-from test_jev_review import JevCase, DEEPSEEK, SECRET
+from test_jev_review import JevCase, DEEPSEEK, SECRET, list_model
 from periods import WIB
 import ai_review
 
@@ -16,6 +16,9 @@ class ReviewSourcesPrompts(JevCase):
         self.assertEqual(ai_review.ReviewScope(buyer_date_from='2026-09-01').source, 'match')
         self.assertEqual(ai_review.ReviewScope().source, 'match')
         self.seed()
+        # The usual company defaults: new buyers (today and yesterday) against the last month of listings.
+        self.call(self.admin, '/company/settings', 'PUT', {'matching_filter_defaults': {'buyer_period': 'today_yesterday',
+                                                                                        'listing_period': 'last_1_month'}}, owner=self.user)
         today = datetime.now(WIB).date().isoformat()
         with workspace_scope(self.company['company_id']), connect() as conn:
             conn.execute("UPDATE xm.raw_messages SET sent_at=now()-interval '40 days' WHERE company_id=current_setting('xm.workspace_id')")
@@ -63,15 +66,19 @@ class ReviewSourcesPrompts(JevCase):
         snapshot = self.call(self.boss, '/ai/review-runs/' + first['id'])
         self.assertEqual(snapshot['payload']['custom_prompt'], body['content'])
         self.assertEqual(snapshot['payload']['system_prompt'], ai_review.SYSTEM_PROMPT)
+        # Reviewed pairs are not offered again, so the cache key shows in the prompt version: the run's snapshot keeps
+        # its version, the edited saved prompt gets a new one (its answers are not reused).
         cached = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'custom_prompt': body['content']})
-        self.assertEqual(cached['to_call'], 0)
+        self.assertEqual(cached['prompt_version'], snapshot['prompt_version'])
         changed = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'prompt_id': shared['id']})
-        self.assertGreater(changed['to_call'], 0)
+        self.assertNotEqual(changed['prompt_version'], snapshot['prompt_version'])
+        self.assertTrue(changed['prompt_version'].startswith(ai_review.PROMPT_VERSION + '-'))
         self.call(self.boss, '/ai/prompts/' + shared['id'], 'DELETE', status=204)
         self.call(self.boss, '/ai/prompts/' + personal['id'], 'DELETE', status=204)
 
     def test_custom_prompt_reaches_decision_models(self):
         self.seed(); self.add_key()
+        list_model('typesafe/jev-1.13', 'Jev 1.13', 0.00000004, 0.0)  # decision models only come from older lists
         run = self.start(model='typesafe/jev-1.13', custom_prompt='Verify the certificate.')
         self.work()
         calls = [c['payload'] for c in self.fake.calls if c['url'] == ai_review.DECISIONS_URL]

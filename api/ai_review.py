@@ -1,10 +1,10 @@
-"""Jev review: an AI second opinion on the pairs the rule engine found (company admins only).
+"""AI Review: an AI second opinion on the pairs the rule engine found (company admins only).
 
 Flow: ``POST /ai/review-runs/estimate`` (how many pairs, tokens and cost) -> ``POST /ai/review-runs`` (a queued run
 with one ``xm.ai_reviews`` row per pair) -> the worker's review thread calls OpenRouter for the pending rows in small
 chunks (``process_next_review``), at most ``MAX_CONCURRENCY`` requests at a time, and never blocks the maintenance and
 import loop. A pair whose two texts were already reviewed with the same model and prompt version reuses that answer.
-The run page reads progress and results, an admin may override a decision, and "Export Jev-approved" renders the
+The run page reads progress and results, an admin may override a decision, and "Export AI-approved" renders the
 recommended pairs with the same per-person PDF layout as "Export both directions".
 """
 import hashlib
@@ -15,11 +15,12 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -33,51 +34,60 @@ from company import MatchingFilterDefaults, company_row
 from db import connect
 from parser import clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
+from review_context import Knowledge, knowledge_text, row_phones, tolerance_values
 from tenant import workspace_id, workspace_scope
 
 router = APIRouter(prefix='/ai')
 
-PROMPT_VERSION = 'jev-v1'
+# review-v2: no persona, company knowledge (location table, distances, glossary) in every request.
+# review-v3: rules for what admins kept correcting: silence in the listing is an issue, not "unsure"; price up to 15 % and
+# size up to 10 % short are within reach; a region with example areas; local terms (TS, hook, BU). Older runs keep their
+# own version (jev-v1 text, jev-d2 decision models) and stay readable; a new version is never answered from older caches.
+# review-v4: the price and size reach come from the tolerances in COMPANY KNOWLEDGE (the company's Warm allowances, or the
+# AI Review preferences of a sales number on the watchlist) instead of fixed 15 % / 10 %; they are part of the cache key.
+PROMPT_VERSION = 'review-v4'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
 EXTERNAL_MODEL_LABEL = 'External AI Review'
+# Company accounts: 100 credits each calendar month (Jakarta time), refilled on the 1st, never carried over; 1 manual run =
+# 1 credit, at most 100 pairs per run. The platform admin is not charged and keeps the full limit.
+MONTHLY_CREDITS = 100
+USER_MAX_PAIRS = 100
 RECOMMEND_AT = 0.70  # recommend probability at or above: recommend
 REJECT_AT = 0.40     # strictly below: reject; 40% through <70%: unsure
 OPENROUTER = os.getenv('XM_OPENROUTER_URL', 'https://openrouter.ai/api/v1').rstrip('/')
-MODELS_URL = OPENROUTER + '/models'
-DECISION_MODELS_URL = MODELS_URL + '?output_modalities=decisions'
+MODEL_URL = OPENROUTER + '/models/{}/endpoints'  # one model: its name and the providers that serve it, with prices
 CHAT_URL = OPENROUTER + '/chat/completions'
 # Decision models (OpenRouter output modality "decisions", e.g. TypeSafe's Jev) answer typed questions with probabilities
-# on a separate endpoint instead of writing text.
+# on a separate endpoint. New runs cannot choose them any more; runs started before keep working.
 DECISIONS_URL = os.getenv('XM_OPENROUTER_DECISIONS_URL', re.sub(r'/v1$', '', OPENROUTER) + '/alpha/decisions')
 APP_URL = os.getenv('XM_PUBLIC_URL', 'https://autoaudit.id')
-APP_TITLE = 'Property Auto Audit - Jev review'
-# Pinned on top of the model list. "~" ids are OpenRouter aliases and are sent unchanged.
-PRESETS = (
-    {'id': 'z-ai/glm-5.3-flash', 'name': 'GLM 5.3 Flash'},
-    {'id': 'typesafe/jev-1.13', 'name': 'Jev 1.13'},
-    {'id': 'typesafe/jev-1.14', 'name': 'Jev 1.14'},
-    {'id': '~typesafe/jev-latest', 'name': 'Jev Latest'},
-    {'id': 'typesafe/jev-router', 'name': 'Jev Router (text model that picks a model for you)'},
-    {'id': 'deepseek/deepseek-v4.1-flash', 'name': 'DeepSeek V4.1 Flash'},
-    {'id': 'meta/muse-spark-1.3-contributor', 'name': 'Muse Spark 1.3 Contributor'},
-)
-DEFAULT_MODEL = PRESETS[0]['id']
-# Known decision models; the model list's output_modalities ("decisions") adds any others.
+APP_TITLE = 'Property Auto Audit - AI Review'
+# The model list lives in xm.ai_review_models: the platform admin adds a model by its OpenRouter ID after an
+# availability check, so no page ever loads OpenRouter's full catalogue. The default is always on the list.
+DEFAULT_MODEL = 'z-ai/glm-5.3-flash'
+DEFAULT_MODEL_NAME = 'GLM 5.3 Flash'
+# Decision models of older runs (labels, prompt version); never offered for new runs.
 KNOWN_DECISION_MODELS = frozenset({
     'typesafe/jev-1.13', 'typesafe/jev-1.14', '~typesafe/jev-latest', 'perplexity/pplx-decider-v1.2', 'microsoft/microsoft-decision-1',
     'openai/gpt-6-luna-decisions', 'cloudflare/clef', 'liquid/d1', 'upstage/solar-decide', 'inception/mercury-decide'})
+# Names of the former built-in presets, for runs and Match badges made with them (new runs store the list name).
+OLD_MODEL_LABELS = {'typesafe/jev-1.13': 'Jev 1.13', 'typesafe/jev-1.14': 'Jev 1.14', '~typesafe/jev-latest': 'Jev Latest',
+                    'typesafe/jev-router': 'Jev Router', 'deepseek/deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
+                    'meta/muse-spark-1.3-contributor': 'Muse Spark 1.3 Contributor'}
 MODEL_ID = re.compile(r'~?[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}')
-MODELS_TTL = 3600
 REQUEST_TIMEOUT = 60
 RETRIES = 3
 RETRY_BASE_SECONDS = float(os.getenv('XM_JEV_RETRY_SECONDS', '1'))
 MAX_CONCURRENCY = 4
 CHUNK = 8
 MAX_PAIRS = 2000
-SCAN_LIMIT = 20000  # candidate pairs read before sorting; protects the API process on very large companies
 MAX_OUTPUT_TOKENS = int(os.getenv('XM_JEV_MAX_TOKENS', '2000'))
-OUTPUT_TOKENS_GUESS = 260
+# Reasoning models (GLM 5.3 Flash, DeepSeek V4.1 Flash) think before they answer. Unbounded, the thinking used all of
+# MAX_OUTPUT_TOKENS and left an empty answer, saved as "unsure" (about 1 in 5 production answers until Dec 2026).
+# OpenRouter's unified setting; models without reasoning ignore it. Set XM_AI_REASONING_EFFORT='' to send none.
+REASONING_EFFORT = os.getenv('XM_AI_REASONING_EFFORT', 'low').strip()
+OUTPUT_TOKENS_GUESS = 400  # answer plus low-effort reasoning (measured about 370 with GLM 5.3 Flash)
 STATUS_ORDER = ('hot', 'warm', 'custom')
 DECISIONS = ('recommend', 'reject', 'unsure')
 _sleep = time.sleep
@@ -106,8 +116,9 @@ def http_json(method, url, headers=None, payload=None, timeout=REQUEST_TIMEOUT):
 
 
 # ---------------------------------------------------------------- models
-_models_cache = {'at': 0.0, 'models': None, 'error': None}
-_models_lock = threading.Lock()
+MODEL_COLUMNS = 'id,name,context_length,prompt_price,completion_price,json_mode,checked_at'
+_price_checks = set()  # model IDs whose price check is running or done in this process
+_price_lock = threading.Lock()
 
 
 def _price(value):
@@ -118,83 +129,112 @@ def _price(value):
     return number if number >= 0 else None  # routers report -1: the price depends on the model they pick
 
 
-def _text_model(item):
-    arch = item.get('architecture') or {}
-    outputs = arch.get('output_modalities')
-    if isinstance(outputs, list) and outputs:
-        return 'text' in outputs and 'image' not in outputs and 'audio' not in outputs
-    modality = str(arch.get('modality') or 'text->text')
-    return modality.split('->')[-1].strip() == 'text'
+def _median(values):
+    values = sorted(values)
+    if not values:
+        return None
+    middle = len(values) // 2
+    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
 
 
-def _decision_item(item):
-    outputs = (item.get('architecture') or {}).get('output_modalities')
-    return (isinstance(outputs, list) and 'decisions' in outputs) or item.get('id') in KNOWN_DECISION_MODELS
+def _display_name(name, model):
+    """'Z.ai: GLM 5.3 Flash' -> 'GLM 5.3 Flash' (OpenRouter puts the vendor first)."""
+    name = str(name or '').strip() or model
+    return name.split(': ', 1)[1].strip() if ': ' in name else name
 
 
-def _model_row(item):
-    pricing = item.get('pricing') or {}
-    decision = _decision_item(item)
-    prompt, completion = _price(pricing.get('prompt')), _price(pricing.get('completion'))
-    if decision and prompt is not None and completion is None:
-        completion = 0.0  # decision models bill input tokens
-    known = prompt is not None and completion is not None
-    supported = item.get('supported_parameters')
-    return {'id': item['id'], 'name': item.get('name') or item['id'], 'context_length': item.get('context_length'),
-            'pricing': {'prompt': prompt, 'completion': completion} if known else None, 'price_varies': not known,
-            'json_mode': 'response_format' in supported if isinstance(supported, list) else None,
-            'kind': 'decision' if decision else 'text'}
+def check_model(model):
+    """OpenRouter's answer for one model ID (no catalogue download): available or not, with name and price.
+
+    The price is the median over the providers that serve the model (OpenRouter routes between them), so the
+    estimate is an "about" figure."""
+    url = MODEL_URL.format(urllib.parse.quote(model, safe='/:~._-'))
+    try:
+        status, data = http_json('GET', url, timeout=20)
+    except TransportError as exc:
+        raise HTTPException(502, f'OpenRouter could not be reached ({exc}). Please try again.')
+    info = data.get('data') if isinstance(data.get('data'), dict) else {}
+    if status == 404 or (status == 200 and not info.get('id')):
+        return {'id': model, 'available': False,
+                'message': 'OpenRouter has no model with this ID. Copy the ID exactly from the model page on openrouter.ai.'}
+    if status != 200:
+        raise HTTPException(502, f'OpenRouter answered HTTP {status}. Please try again.')
+    outputs = (info.get('architecture') or {}).get('output_modalities') or ['text']
+    name = _display_name(info.get('name'), model)
+    if 'text' not in outputs or {'decisions', 'image', 'audio'} & set(outputs):
+        return {'id': model, 'name': name, 'available': False,
+                'message': 'This model does not answer with text, so AI Review cannot use it.'}
+    endpoints = [e for e in info.get('endpoints') or [] if isinstance(e, dict) and str(e.get('status', 0)) not in ('-1', '-2')]
+    if not endpoints:
+        return {'id': model, 'name': name, 'available': False, 'message': 'No provider serves this model on OpenRouter right now.'}
+    prompt = _median([p for p in (_price((e.get('pricing') or {}).get('prompt')) for e in endpoints) if p is not None])
+    completion = _median([p for p in (_price((e.get('pricing') or {}).get('completion')) for e in endpoints) if p is not None])
+    return {'id': model, 'name': name, 'available': True, 'providers': len(endpoints),
+            'pricing': {'prompt': prompt, 'completion': completion} if prompt is not None and completion is not None else None,
+            'context_length': max((int(e.get('context_length') or 0) for e in endpoints), default=0) or info.get('context_length'),
+            'json_mode': any('response_format' in (e.get('supported_parameters') or []) for e in endpoints)}
 
 
-def load_models(refresh=False):
-    """OpenRouter's public text and decision models, cached for an hour; a failed refresh keeps serving the last good list."""
-    with _models_lock:
-        fresh = _models_cache['models'] is not None and time.time() - _models_cache['at'] < MODELS_TTL
-        if fresh and not refresh:
-            return _models_cache['models'], None
-        try:
-            status, data = http_json('GET', MODELS_URL, timeout=20)
-            if status != 200 or not isinstance(data.get('data'), list):
-                raise TransportError(f'HTTP {status}')
-            items = list(data['data'])
-            try:  # decision models may only be listed when asked for by output modality
-                extra_status, extra = http_json('GET', DECISION_MODELS_URL, timeout=20)
-                if extra_status == 200 and isinstance(extra.get('data'), list):
-                    items += extra['data']
-            except TransportError:
-                pass
-            rows = {}
-            for item in items:
-                if isinstance(item, dict) and item.get('id') and item['id'] not in rows and (_text_model(item) or _decision_item(item)):
-                    rows[item['id']] = _model_row(item)
-            models = list(rows.values())
-            models.sort(key=lambda row: row['name'].lower())
-            _models_cache.update(at=time.time(), models=models, error=None)
-            return models, None
-        except TransportError as exc:
-            error = f'The OpenRouter model list could not be loaded ({exc}).'
-            _models_cache['error'] = error
-            return _models_cache['models'] or [], error
+def model_row(row):
+    known = row['prompt_price'] is not None and row['completion_price'] is not None
+    return {'id': row['id'], 'name': row['name'], 'context_length': row['context_length'],
+            'pricing': {'prompt': float(row['prompt_price']), 'completion': float(row['completion_price'])} if known else None,
+            'price_varies': not known, 'json_mode': row['json_mode'], 'kind': 'text', 'preset': True, 'listed': True,
+            'default': row['id'] == DEFAULT_MODEL, 'checked_at': row['checked_at']}
 
 
-def preset_rows(models):
-    by_id = {row['id']: row for row in models}
-    rows = []
-    for preset in PRESETS:
-        found = by_id.get(preset['id'])
-        rows.append({**(found or {'id': preset['id'], 'context_length': None, 'pricing': None, 'price_varies': True, 'json_mode': None,
-                                  'kind': 'decision' if is_known_decision(preset['id']) else 'text'}),
-                     'name': preset['name'], 'preset': True, 'listed': bool(found), 'default': preset['id'] == DEFAULT_MODEL})
-    return rows
+def registry(conn):
+    """The AI Review model list, the default first."""
+    rows = conn.execute(f'SELECT {MODEL_COLUMNS} FROM xm.ai_review_models ORDER BY id<>%s, lower(name), id', (DEFAULT_MODEL,)).fetchall()
+    return [model_row(row) for row in rows]
 
 
-def model_info(model):
-    models, _ = load_models()
-    for row in preset_rows(models) + models:
-        if row['id'] == model:
-            return row
-    return {'id': model, 'name': model, 'pricing': None, 'price_varies': True, 'json_mode': None, 'listed': False,
+def model_info(model, conn=None):
+    """The model's list entry (name, price, JSON mode); a model that is not on the list gets no price."""
+    if conn is None:
+        with connect() as own:
+            return model_info(model, own)
+    row = conn.execute(f'SELECT {MODEL_COLUMNS} FROM xm.ai_review_models WHERE id=%s', (model,)).fetchone()
+    if row:
+        return model_row(row)
+    return {'id': model, 'name': model_label(model), 'pricing': None, 'price_varies': True, 'json_mode': None, 'listed': False,
             'kind': 'decision' if is_known_decision(model) else 'text'}
+
+
+def save_check(conn, result, user_id=None):
+    """Insert or refresh a model's list entry from a check result; returns the cursor (one row)."""
+    pricing = result.get('pricing') or {}
+    return conn.execute(f'''INSERT INTO xm.ai_review_models(id,name,context_length,prompt_price,completion_price,json_mode,added_by,checked_at)
+      VALUES (%s,%s,%s,%s,%s,%s,%s,now())
+      ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,context_length=EXCLUDED.context_length,prompt_price=EXCLUDED.prompt_price,
+        completion_price=EXCLUDED.completion_price,json_mode=EXCLUDED.json_mode,checked_at=now()
+      RETURNING {MODEL_COLUMNS}''',
+      (result['id'], result.get('name') or result['id'], result.get('context_length'), pricing.get('prompt'), pricing.get('completion'),
+       result.get('json_mode'), user_id))
+
+
+def check_prices_later(models):
+    """Fill in the price of listed models never checked (the seeded default), once per process, off the request."""
+    todo = [row['id'] for row in models if row['checked_at'] is None]
+    with _price_lock:
+        todo = [model for model in todo if model not in _price_checks]
+        _price_checks.update(todo)
+    if not todo:
+        return
+
+    def work():
+        for model in todo:
+            try:
+                result = check_model(model)
+                if result.get('available'):
+                    with connect() as conn:
+                        save_check(conn, {**result, 'name': model_label(model) if model == DEFAULT_MODEL else result['name']})
+                        conn.commit()
+            except Exception as exc:  # the price stays "varies"; the next process tries again
+                logging.getLogger(__name__).warning('Price check of %s failed: %s', model, exc)
+                with _price_lock:
+                    _price_checks.discard(model)
+    threading.Thread(target=work, name='ai-model-prices', daemon=True).start()
 
 
 def is_known_decision(model):
@@ -202,7 +242,8 @@ def is_known_decision(model):
 
 
 def is_decision_model(model):
-    return is_known_decision(model) or model_info(model).get('kind') == 'decision'
+    """Decision models cannot be added to the list, so only older runs name one."""
+    return is_known_decision(model)
 
 
 def prompt_version_for(model):
@@ -212,35 +253,101 @@ def prompt_version_for(model):
 def model_label(model):
     if model == EXTERNAL_MODEL:
         return EXTERNAL_MODEL_LABEL
-    return next((preset['name'] for preset in PRESETS if preset['id'] == model), model)
+    if model == DEFAULT_MODEL:
+        return DEFAULT_MODEL_NAME
+    return OLD_MODEL_LABELS.get(model, model)
+
+
+def require_listed(conn, model):
+    if not conn.execute('SELECT 1 FROM xm.ai_review_models WHERE id=%s', (model,)).fetchone():
+        raise HTTPException(400, 'Choose a model from the AI Review model list. Only the super admin can add models.')
+
+
+def require_model_admin(request):
+    if (current_user(request) or {}).get('role') != 'admin':
+        raise HTTPException(403, 'Only the super admin can change the AI Review model list.')
+
+
+class ModelChoice(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(min_length=1, max_length=200)
+
+    @field_validator('id')
+    @classmethod
+    def model_id(cls, value):
+        value = value.strip()
+        if value.startswith('https://openrouter.ai/'):  # a pasted model page link
+            value = value.removeprefix('https://openrouter.ai/').split('?')[0].strip('/')
+        if value == EXTERNAL_MODEL or not MODEL_ID.fullmatch(value):
+            raise ValueError('Paste the model ID from OpenRouter, for example z-ai/glm-5.3-flash.')
+        return value
 
 
 @router.get('/models')
-def list_models(refresh: bool = False):
-    models, error = load_models(refresh)
+def list_models():
     with connect() as conn:
+        models = registry(conn)
         last = conn.execute("SELECT ai_review_model FROM xm.app_preferences WHERE company_id=current_setting('xm.workspace_id')").fetchone()
-    return {'presets': preset_rows(models), 'models': models, 'default_model': DEFAULT_MODEL,
-            'last_model': (last or {}).get('ai_review_model') or DEFAULT_MODEL, 'error': error}
+    check_prices_later(models)
+    listed = {row['id'] for row in models}
+    last = (last or {}).get('ai_review_model')
+    return {'presets': models, 'models': [], 'default_model': DEFAULT_MODEL,
+            'last_model': last if last in listed else DEFAULT_MODEL, 'error': None}
+
+
+@router.post('/models/check')
+def check_listed_model(payload: ModelChoice, request: Request):
+    """Platform admin: is this OpenRouter model available? Nothing is saved."""
+    require_model_admin(request)
+    result = check_model(payload.id)
+    with connect() as conn:
+        result['listed'] = bool(conn.execute('SELECT 1 FROM xm.ai_review_models WHERE id=%s', (payload.id,)).fetchone())
+    return result
+
+
+@router.post('/models', status_code=201)
+def add_model(payload: ModelChoice, request: Request):
+    """Platform admin: add an available OpenRouter model to the list (checked again, so the saved price is current)."""
+    require_model_admin(request)
+    result = check_model(payload.id)
+    if not result['available']:
+        raise HTTPException(400, result['message'])
+    with connect() as conn:
+        row = save_check(conn, result, current_user(request)['id']).fetchone()
+        conn.commit()
+    return model_row(row)
+
+
+@router.delete('/models/{model_id:path}', status_code=204)
+def remove_model(model_id: str, request: Request):
+    """Platform admin: take a model off the list. Runs that used it keep their results."""
+    require_model_admin(request)
+    if model_id == DEFAULT_MODEL:
+        raise HTTPException(400, 'The default model stays on the list.')
+    with connect() as conn:
+        if not conn.execute('DELETE FROM xm.ai_review_models WHERE id=%s RETURNING id', (model_id,)).fetchone():
+            raise HTTPException(404, 'This model is not on the list.')
+        conn.commit()
 
 
 # ---------------------------------------------------------------- prompt
-SYSTEM_PROMPT = """You are Jev, a senior property-matching reviewer for real-estate agents in Surabaya, Indonesia. Agents post buyer requests and property listings in WhatsApp groups, mostly in Indonesian with slang and abbreviations. A rule engine has paired one BUYER REQUEST with one PROPERTY LISTING. Decide whether this pair is worth recommending to the agent: could the listing realistically satisfy what the buyer asked for? Judge only the two texts you are given. The rule engine's parsed fields and explanation are hints and may be wrong; always check them against the texts.
+SYSTEM_PROMPT = """You are a senior property-matching reviewer for real-estate agents in Surabaya, Indonesia. Agents post buyer requests and property listings in WhatsApp groups, mostly in Indonesian with slang and abbreviations. A rule engine has paired one BUYER REQUEST with one PROPERTY LISTING. Decide whether this pair is worth recommending to the agent: could the listing realistically satisfy what the buyer asked for? Judge the two texts you are given, using the COMPANY KNOWLEDGE block for places, developments, distances, local terms and tolerances. The rule engine's parsed fields and explanation are hints and may be wrong; always check them against the texts.
 
 Check in this order (a clear failure on an earlier point is enough to reject):
 1. Purpose first. beli / cari / dicari / butuh / mau beli / investasi / WTB = wants to buy. sewa / kontrak / renter / for rent / lease / disewakan = rent. A buyer who wants to buy needs a listing for sale (dijual / jual / for sale); a renter needs a listing for rent. A listing for "jual / sewa" fits both.
 2. Unit type. rumah (house), apartemen / apartment / apt with unit types studio, 1BR, 2BR, 3BR (the unit type must match when the buyer names one), ruko / rukan (shophouse), gudang (warehouse), tanah / kavling / lahan (land), kantor / office, pabrik (factory), kost, villa. A house is not a ruko; land is not a house.
-3. Area, at the level the buyer named it: a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A cluster inside the named region fits; a different cluster does not fit a buyer who named one specific cluster. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. Nearby is NOT equal: a neighbouring area or "dekat X" does not satisfy a buyer who named X.
-4. Price and budget. "M" / "milyar" / "miliar" = billion rupiah, "jt" / "juta" = million, "rb" = thousand. "1M-an" means about 0.9 to 1.49 billion (likewise "2M-an" about 1.9 to 2.49 billion). "max / maks" is a ceiling. Hot band: listing price 80-100 % of the budget. Warm: within about plus or minus 15 % of the budget. Clearly above the budget is a reject; below the budget is fine unless the buyer set a minimum. A price per m2 (/m2, per meter) must be multiplied by the land area before comparing. For rent compare like with like: per year (/th, /thn, per tahun) versus per month (/bln, per bulan); one year = 12 months. "Nego" does not change the asking price.
-5. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing clearly smaller than a minimum the buyer stated is a reject.
+3. Area, at the level the buyer named it: a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A cluster inside the named region or development fits. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. COMPANY KNOWLEDGE comes from the company's own location table: trust its places, developments and distances over your own guesses. A nearby alternative (another cluster within the company radius, as COMPANY KNOWLEDGE states) fits when the buyer does not insist on the location and did not exclude it: judge the other points normally, give the distance in the reasons, and add the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". When the buyer names a region and then areas inside it ("Sby Timur: Klampis, Manyar, dll", "Surabaya Barat Darmo Permai, Wiyung"), those areas are preferences: a listing elsewhere in the same region fits, with the issue "Need buyer approval: lokasi <listing area> di luar area yang disebut buyer", unless the buyer insists on the location or excluded it. When the buyer asked only for a specific cluster or development (no region), another cluster that COMPANY KNOWLEDGE does not call nearby does not fit; when the buyer insists on the location, no other cluster fits. When the listing names only a wider area that contains the buyer's street or cluster (listing "Rungkut", buyer "Rungkut Asri Timur"; listing "Pakuwon City", buyer a Pakuwon City cluster), recommend and add an issue to confirm the address. When the listing text itself names the buyer's area ("Suri Mulia, Margomulyo"), the listing is in that area. Obvious misspellings of one place or tower are the same name (Orcad = Orchard, Graha Famili = Graha Family, Darmahusada = Dharmahusada). Being only near a landmark ("dekat X") is not being in X.
+4. Price and budget. "M" / "milyar" / "miliar" = billion rupiah, "jt" / "juta" = million, "rb" = thousand. "1M-an" means about 0.9 to 1.49 billion (likewise "2M-an" about 1.9 to 2.49 billion). "max / maks / under" is a ceiling. The Tolerances line in COMPANY KNOWLEDGE gives the Hot band and how far over the budget is still within reach (15 % when no tolerance is given). A price above the buyer's ceiling by no more than the price tolerance is still within reach: recommend with the issue "Harga <n>% di atas budget, perlu nego". Further above the budget than the price tolerance is a reject. Below the budget is fine; the lower end of a budget range is not a minimum. When the buyer gives no budget ("mengikuti", "menyesuaikan", "bebas", "wajar", or none), the price does not block the pair. A price per m2 (/m2, per meter) must be multiplied by the land area before comparing. For rent compare like with like: per year (/th, /thn, per tahun) versus per month (/bln, per bulan); one year = 12 months. "Nego" does not change the asking price.
+5. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
 6. Legal status. SHM (freehold) is not Surat Ijo (Surabaya municipal land lease). SHMRS / strata title for apartments. PPJB is a sale agreement, not a certificate. KPR / KPA (mortgage) needs a bankable title (SHM, HGB or SHMRS), not Surat Ijo, Petok D or PPJB only.
-7. Other requirements the buyer states: apartment tower letter (Tower A is not Tower B), floor level (lantai rendah / tinggi), furnishing (kosongan / unfurnished versus furnished / full furnish / semi furnish), building condition ("hitung tanah", rumah tua, hancur = land value only; baru, gress, siap huni, minimalis = good condition), lease length (for example minimal 2 tahun), facing (hadap timur / utara / selatan / barat), bedrooms (KT), bathrooms (KM), carport, road width.
+7. Other requirements the buyer states: apartment tower letter (Tower A is not Tower B), floor level (lantai rendah / tinggi), furnishing (kosongan / unfurnished versus furnished / full furnish / semi furnish), building condition ("hitung tanah", rumah tua, hancur = land value only; baru, gress, siap huni, minimalis = good condition), lease length (for example minimal 2 tahun), facing (hadap timur / utara / selatan / barat), bedrooms (KT), bathrooms (KM), carport, road width. Furnishing, building condition, lease length and payment period (bulanan versus tahunan, 1 year versus minimum 2 years) can usually be arranged: a difference goes in issues, not a reject, unless the buyer insists on it (wajib, harus, hanya, tidak mau) and the listing clearly says the opposite. Facing, apartment tower and a minimum bedroom count are hard requirements when the listing clearly contradicts them.
 8. One WhatsApp bubble may contain several properties or requests. Judge only the part you are given and ignore the others.
+9. Local terms. TS = tusuk sate (a plot at the end of a T-junction road), hook = corner plot, BU = butuh uang (motivated seller, below-market price), nol jalan = directly on the road, "no barat / no timur" = not facing west / east (a region is written "Sby Barat", "Surabaya Timur"). Do not guess an abbreviation that neither these rules nor COMPANY KNOWLEDGE explain (for example "VSR"): treat it as a place or name an agent should check, never as a requirement the listing breaks.
 
 Decisions:
-- "recommend": purpose, unit type and area fit, price and sizes are within reach, and nothing the buyer insisted on is contradicted.
-- "reject": at least one hard requirement is clearly contradicted (purpose, unit type, area outside or excluded, price far outside the budget, a required legal status, tower or unit type).
-- "unsure": important information is missing or ambiguous, so an agent must check by hand.
+- "recommend": purpose, unit type and area fit (a nearby alternative from COMPANY KNOWLEDGE or another area in the buyer's region counts, with its "Need buyer approval" issue), price and sizes are within reach, and nothing the buyer insisted on is clearly contradicted. Put every check an agent must still make in issues.
+- "reject": at least one hard requirement is clearly contradicted by the texts (purpose, unit type, area outside or excluded, price over the budget by more than the price tolerance, a size below the buyer's minimum by more than the size tolerance, a required legal status, tower or unit type, or something else the buyer insisted on).
+- "unsure": only when purpose, unit type or area cannot be judged from the texts (for example the listing does not say where it is). A requirement the listing does not mention (floors, certificate, condition, furnishing, bedrooms, road width, flooding, facing, golf view, a price shown as "DM" or "hubungi") is not a reason for "unsure" or "reject", even when the buyer insists on it: recommend and put the check in issues. Silence in the listing is not a contradiction.
 "confidence" is your probability (0 to 1) that the decision is right.
 
 Answer with ONE JSON object and nothing else:
@@ -277,8 +384,11 @@ def parsed_hints(row):
     return hints
 
 
-def input_hash(buyer_text, listing_text):
-    return hashlib.sha256(json.dumps([buyer_text, listing_text], ensure_ascii=False).encode()).hexdigest()
+def input_hash(buyer_text, listing_text, tolerance=None):
+    """Cache key of one pair. The tolerances (prompt review-v4) are part of it: the same texts with another sales
+    preference need their own answer. Without tolerances the key is the one older versions used."""
+    parts = [buyer_text, listing_text] + ([dict(sorted(tolerance.items()))] if tolerance else [])
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
 
 def user_message(item):
@@ -286,10 +396,12 @@ def user_message(item):
     direction = 'Buyer -> Listing (finding listings for this buyer)' if item['direction'] == 'buyer' \
         else 'Listing -> Buyer (finding buyers for this listing)'
     explanation = '\n'.join(f'- {line}' for line in hints.get('explanation') or []) or '- (none)'
+    knowledge = knowledge_text(hints.get('knowledge'))
     return (f"Direction: {direction}\n"
             f"Rule engine status: {hints.get('status') or 'unknown'} (score {hints.get('score')})\n\n"
             f"BUYER REQUEST:\n<<<\n{item['buyer_text']}\n>>>\n\n"
             f"PROPERTY LISTING:\n<<<\n{item['listing_text']}\n>>>\n\n"
+            + (knowledge + "\n\n" if knowledge else '') +
             "Rule engine hints (may be wrong):\n"
             f"Buyer parsed: {json.dumps(hints.get('buyer') or {}, ensure_ascii=False, default=str)}\n"
             f"Listing parsed: {json.dumps(hints.get('listing') or {}, ensure_ascii=False, default=str)}\n"
@@ -644,8 +756,23 @@ def _part(row):
     return (row.get('segment_text') or row.get('raw_text') or '').strip()
 
 
+def _review_order(source, direction):
+    """Sort key of a source inside one status: newest first (undated first), Listing -> Buyer before Buyer -> Listing."""
+    sent = source.get('sent_at')
+    return (-(sent.timestamp()) if sent else float('-inf'), direction != 'property', str(source['id']))
+
+
+EXACT_AVAILABLE_UP_TO = 1000  # below this many candidate pairs the scan reads them all, so "available" is exact
+
+
 def scan_candidates(conn, scope):
-    """(group_by, deduplicated pairs in review order, number of pairs found, scan truncated?)."""
+    """(group_by, deduplicated pairs in review order, number of pairs found, is that number an upper bound?).
+
+    Review order: Hot, then Warm, then Custom; inside a status the newest source first; per source its list order.
+    The per-status pair counts of every eligible source come from one query per direction; recommendations are then
+    read only for the sources needed to fill ``max_pairs``, in review order, so the first ``max_pairs`` pairs are
+    exactly those of a full scan. ``available`` is exact for small scopes, otherwise the number of matched pairs
+    before skipping reviewed and duplicate pairs (``truncated`` then says it is an upper bound)."""
     from export_all import Filters, scope as export_scope
     from report import pair_status
     group_by = company_row(conn)['listing_group_by'] or 'sender'
@@ -664,55 +791,88 @@ def scan_candidates(conn, scope):
         AND (a.status='done' OR (a.status='pending' AND r.status IN ('queued','running')))
         AND a.source_public_id IS NOT NULL AND a.target_public_id IS NOT NULL""").fetchall()
     reviewed = {(row['buyer'], row['listing']) for row in prior}
-    found, truncated = [], False
     directions = scope.direction_list()
     yield 5
+    # Every eligible source of each direction with its pair counts per status (the export's own scope).
+    sources, windows = [], {}
     for index, direction in enumerate(directions):
         filters = Filters(direction=direction, statuses=','.join(chosen), stock_status='ready', group_by=group_by,
                           **periods)
         _, eligible, params = export_scope(conn, None, filters)
-        sources = conn.execute('WITH ' + eligible + ' SELECT id,group_key,contact_name FROM eligible ORDER BY sent_at DESC NULLS LAST,id', params).fetchall()
-        groups_by_id = {row['id']: row for row in sources if wanted is None or row['group_key'] in wanted}
-        _, (target_clause, target_params) = filters.windows(direction)
-        ids = list(groups_by_id)
-        for start in range(0, len(ids), 100):
-            groups = workspace_cache.recommendations(conn, direction, ids[start:start + 100], target_clause=target_clause,
+        rows = conn.execute('WITH ' + eligible + """ SELECT id,group_key,contact_name,sent_at,hot_count,warm_count,custom_count
+          FROM eligible ORDER BY sent_at DESC NULLS LAST,id""", params).fetchall()
+        groups_by_id = {row['id']: row for row in rows if wanted is None or row['group_key'] in wanted}
+        windows[direction] = filters.windows(direction)[1]
+        sources += [(direction, row) for row in groups_by_id.values()]
+        yield 5 + int(25 * (index + 1) / len(directions))
+    total = sum(row[f'{status}_count'] or 0 for _, row in sources for status in chosen)
+    limit = max(scope.max_pairs, total if total <= EXACT_AVAILABLE_UP_TO else 0)
+    recommendations, seen, pairs = {}, set(), []
+
+    def fetch(batch):
+        """Read the recommendations of these (direction, row) sources, one query per direction."""
+        for direction in directions:
+            ids = [row['id'] for d, row in batch if d == direction and (d, row['id']) not in recommendations]
+            if not ids:
+                continue
+            target_clause, target_params = windows[direction]
+            groups = workspace_cache.recommendations(conn, direction, ids, target_clause=target_clause,
                                                      target_params=target_params)['groups']
+            for id_ in ids:
+                recommendations[(direction, id_)] = None  # sources the recommendations query leaves out
             for group in groups:
-                source = group['source']
-                for rank, target in enumerate(group['recommendations']):
-                    status = pair_status(target)
+                recommendations[(direction, group['source']['id'])] = (group['source'], group['recommendations'])
+
+    done = 0
+    for status in chosen:
+        queue = [(direction, row) for direction, row in sources if (row[f'{status}_count'] or 0) > 0]
+        queue.sort(key=lambda item: (-(item[1]['sent_at'].timestamp()) if item[1]['sent_at'] else float('-inf'),
+                                     item[0] != 'property', str(item[1]['id'])))
+        position = 0
+        while position < len(queue) and len(pairs) < limit:
+            # Enough sources to cover the pairs still needed (with room for reviewed and duplicate pairs).
+            needed, batch = (limit - len(pairs)) * 1.5 + 10, []
+            while position < len(queue) and (len(batch) < 50 or needed > 0) and len(batch) < 500:
+                batch.append(queue[position])
+                needed -= queue[position][1][f'{status}_count'] or 0
+                position += 1
+            fetch(batch)
+            ordered = []
+            for direction, row in batch:
+                found = recommendations.get((direction, row['id']))
+                if found:
+                    ordered.append((_review_order(found[0], direction), direction, row, found))
+            ordered.sort(key=lambda item: item[0])
+            for _, direction, row, (source, targets) in ordered:
+                for rank, target in enumerate(targets):
+                    if pair_status(target) != status:
+                        continue
                     buyer, listing = (source, target) if direction == 'buyer' else (target, source)
-                    if status in chosen and (buyer.get('public_id'), listing.get('public_id')) not in reviewed:
-                        found.append({'direction': direction, 'source': source, 'target': target, 'status': status, 'rank': rank,
-                                      'group': groups_by_id[source['id']]})
-            fraction = min(start + 100, len(ids)) / len(ids)
-            yield 5 + int(85 * (index + fraction) / len(directions))
-            if len(found) >= SCAN_LIMIT:
-                truncated = True
-                break
-        if truncated:
-            break
+                    if (buyer.get('public_id'), listing.get('public_id')) in reviewed:
+                        continue
+                    key = (direction, _part(source), _part(target))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    pairs.append({'direction': direction, 'source': source, 'target': target, 'status': status, 'rank': rank,
+                                  'group': row})
+            done += len(batch)
+            yield min(89, 30 + int(59 * max(len(pairs) / max(limit, 1), done / max(len(sources) * len(chosen), 1))))
     yield 90
-    # Hot first, then Warm, then Custom; newest source first; the list order of each source's matches.
-    found.sort(key=lambda c: (STATUS_ORDER.index(c['status']), -(c['source']['sent_at'].timestamp() if c['source'].get('sent_at') else float('-inf')),
-                              c['direction'] != 'property', str(c['source']['id']), c['rank']))
-    seen, pairs = set(), []
-    for candidate in found:
-        key = (candidate['direction'], _part(candidate['source']), _part(candidate['target']))
-        if key in seen:
-            continue
-        seen.add(key)
-        pairs.append(candidate)
-    return group_by, pairs, len(pairs), truncated
+    # Every queue ran out, or the scope was small enough to read whole: the count is exact.
+    exact = len(pairs) < limit or limit >= total
+    return group_by, pairs, len(pairs) if exact else max(len(pairs), total), not exact
 
 
-def review_item(candidate, group_by, position, model):
+def review_item(candidate, group_by, position, model, knowledge=None):
     direction, source, target = candidate['direction'], candidate['source'], candidate['target']
     buyer, listing = (source, target) if direction == 'buyer' else (target, source)
     buyer_text, listing_text = prompt_text(buyer), prompt_text(listing)
     hints = {'status': candidate['status'], 'score': float(target.get('score') or 0), 'explanation': list(target.get('explanation') or []),
              'buyer': parsed_hints(buyer), 'listing': parsed_hints(listing)}
+    if knowledge is not None:
+        hints['knowledge'] = knowledge.for_pair(buyer_text, listing_text, hints['explanation'], hints['buyer'],
+                                                row_phones(buyer), row_phones(listing))
     group = candidate['group']
     key = group['group_key']
     return {'position': position, 'direction': direction, 'source_document_id': source['id'], 'target_document_id': target['id'],
@@ -722,27 +882,27 @@ def review_item(candidate, group_by, position, model):
             'group_key': key, 'group_title': workspace_cache.group_title(group_by, key, group['contact_name']),
             'engine_status': candidate['status'], 'engine_score': float(target.get('score') or 0),
             'engine_explanation': list(target.get('explanation') or []), 'buyer_text': buyer_text, 'listing_text': listing_text,
-            'hints': hints, 'model': model, 'prompt_version': PROMPT_VERSION, 'input_hash': input_hash(buyer_text, listing_text)}
+            'hints': hints, 'model': model, 'prompt_version': PROMPT_VERSION,
+            'input_hash': input_hash(buyer_text, listing_text, tolerance_values(hints.get('knowledge')))}
 
 
 def plan_run(conn, scope):
-    """(items to review, estimate) for ``scope``."""
-    steps = plan_steps(conn, scope)
-    while True:
-        try:
-            next(steps)
-        except StopIteration as done:
-            return done.value
+    """(items to review, estimate, model info) for ``scope``."""
+    return finish(plan_steps(conn, scope))
 
 
 def plan_steps(conn, scope):
-    group_by, pairs, available, truncated = yield from scan_candidates(conn, scope)
+    require_listed(conn, scope.model)
+    group_by, pairs, available, approximate = yield from scan_candidates(conn, scope)
     yield 95
     version = prompt_version_for(scope.model)
     decision = version == DECISION_PROMPT_VERSION
     if scope.custom_prompt.strip():
         version += '-' + hashlib.sha256(scope.custom_prompt.strip().encode()).hexdigest()[:20]
-    items = [review_item(candidate, group_by, index, scope.model) for index, candidate in enumerate(pairs[:scope.max_pairs])]
+    # Text models read the company's location table, distances and glossary with every pair (decision models of older
+    # runs have their own fixed questions).
+    knowledge = Knowledge(conn) if not decision and pairs else None
+    items = [review_item(candidate, group_by, index, scope.model, knowledge) for index, candidate in enumerate(pairs[:scope.max_pairs])]
     for item in items:
         item['prompt_version'] = version
         item['custom_prompt'] = scope.custom_prompt.strip()
@@ -761,7 +921,7 @@ def plan_steps(conn, scope):
     else:
         tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(user_message(item)) for item in calls)
         tokens_out = OUTPUT_TOKENS_GUESS * len(calls)
-    info = model_info(scope.model)
+    info = model_info(scope.model, conn)
     pricing = info.get('pricing')
     cost = round(tokens_in * pricing['prompt'] + tokens_out * pricing['completion'], 6) if pricing else None
     groups = {}
@@ -769,9 +929,10 @@ def plan_steps(conn, scope):
         group = groups.setdefault(item['group_key'], {'key': item['group_key'], 'title': item['group_title'], 'pairs': 0})
         group['pairs'] += 1
     estimate = {
-        'model': scope.model, 'model_label': model_label(scope.model), 'prompt_version': version, 'group_by': group_by,
+        'model': scope.model, 'model_label': info.get('name') or model_label(scope.model), 'prompt_version': version, 'group_by': group_by,
         'model_kind': 'decision' if decision else 'text',
-        'pairs': len(items), 'available': available, 'capped': available > len(items), 'scan_truncated': truncated,
+        'pairs': len(items), 'available': available, 'available_approx': approximate, 'capped': available > len(items),
+        'scan_truncated': False,
         'unique_inputs': len(first), 'cached': len(first) - len(calls), 'to_call': len(calls),
         'tokens_in': tokens_in, 'tokens_out': tokens_out, 'cost': cost, 'price_varies': pricing is None, 'pricing': pricing,
         'by_status': {status: sum(1 for item in items if item['engine_status'] == status) for status in STATUS_ORDER},
@@ -781,44 +942,66 @@ def plan_steps(conn, scope):
     return items, estimate, info
 
 
-def estimate_events(scope, request):
+def estimate_steps(conn, scope, request):
+    scope = apply_company_periods(scope, company_row(conn).get('matching_filter_defaults'))
+    scope = resolve_prompt(conn, scope, request)
+    _, estimate, _ = yield from plan_steps(conn, scope)
+    return estimate
+
+
+def finish(steps):
+    """Run a progress generator to the end and return its value."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def progress_events(steps, key, failure):
+    """NDJSON lines: {"progress": n} while ``steps(conn)`` works, then {"progress": 100, key: value} or {"error": ...}.
+
+    Counting the pairs of a big company takes a minute; the stream shows progress and keeps the connection alive."""
     def event(**data):
         return json.dumps(data, default=str) + '\n'
 
     try:
         yield event(progress=0)
         with connect() as conn:
-            scope = apply_company_periods(scope, company_row(conn).get('matching_filter_defaults'))
-            scope = resolve_prompt(conn, scope, request)
-            steps = plan_steps(conn, scope)
-            previous = 0
+            work, previous = steps(conn), 0
             while True:
                 try:
-                    progress = next(steps)
+                    progress = next(work)
                 except StopIteration as done:
-                    _, estimate, _ = done.value
+                    value = done.value
                     break
                 if progress > previous:
                     yield event(progress=progress)
                     previous = progress
-        yield event(progress=100, estimate=estimate)
+        yield event(progress=100, **{key: value})
     except HTTPException as exc:
-        yield event(error=exc.detail)
+        yield event(error=exc.detail, status=exc.status_code)
     except Exception:
-        logging.getLogger(__name__).exception('Pair estimate failed')
-        yield event(error='Could not count pairs. Please try again.')
+        logging.getLogger(__name__).exception(failure)
+        yield event(error='Could not count pairs. Please try again.' if key == 'estimate' else
+                    'The review could not be started. Please try again.')
+
+
+def wants_progress(request):
+    return request is not None and request.headers.get('accept') == 'application/x-ndjson'
+
+
+def progress_response(steps, key, failure):
+    return StreamingResponse(progress_events(steps, key, failure), media_type='application/x-ndjson',
+                             headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store'})
 
 
 @router.post('/review-runs/estimate')
 def estimate_run(scope: ReviewScope, request: Request):
-    if request.headers.get('accept') == 'application/x-ndjson':
-        return StreamingResponse(estimate_events(scope, request), media_type='application/x-ndjson',
-                                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store'})
+    if wants_progress(request):
+        return progress_response(lambda conn: estimate_steps(conn, scope, request), 'estimate', 'Pair estimate failed')
     with connect() as conn:
-        scope = apply_company_periods(scope, company_row(conn).get('matching_filter_defaults'))
-        scope = resolve_prompt(conn, scope, request)
-        _, estimate, _ = plan_run(conn, scope)
-    return estimate
+        return finish(estimate_steps(conn, scope, request))
 
 
 ITEM_COLUMNS = ('position', 'direction', 'source_document_id', 'target_document_id', 'source_entity_id', 'target_entity_id',
@@ -828,51 +1011,74 @@ ITEM_COLUMNS = ('position', 'direction', 'source_document_id', 'target_document_
 JSON_COLUMNS = {'engine_explanation', 'hints'}
 
 
+def create_steps(conn, scope, request):
+    """Progress while the pairs are counted; returns the new run (or the run an earlier try with this request_id made)."""
+    # Serialize manual starts per company: concurrent tabs share the same balance.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('xm.workspace_id'), 4053))")
+    if scope.request_id:
+        previous = conn.execute("SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id') AND request_id=%s", (scope.request_id,)).fetchone()
+        if previous:
+            return run_summary(conn, previous['id'])
+    charged = current_user(request)['role'] != 'admin'
+    month = credit_month()
+    if charged and review_credits(conn, month)['remaining'] <= 0:
+        raise HTTPException(409, 'Your company has used this month\'s AI Review credits. They refill to '
+                                 f'{MONTHLY_CREDITS} on the 1st of next month.')
+    if charged and scope.max_pairs > USER_MAX_PAIRS:
+        scope = scope.model_copy(update={'max_pairs': USER_MAX_PAIRS})
+    if scope.key_id and current_user(request)['role'] != 'admin':
+        raise HTTPException(403, 'Only the platform administrator can choose an API key.')
+    scope = apply_company_periods(scope, company_row(conn).get('matching_filter_defaults'))
+    scope = resolve_prompt(conn, scope, request)
+    key_id = resolve_key_id(conn, scope.key_id)
+    items, estimate, info = yield from plan_steps(conn, scope)
+    if not items:
+        raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
+    run_id = uuid.uuid4()
+    payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
+               'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
+               'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
+               'credits_charged': 1 if charged else 0}
+    conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
+      VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
+      (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(payload),
+       json.dumps(estimate, default=str), scope.request_id))
+    columns = ('run_id', 'company_id', *ITEM_COLUMNS)
+    with conn.cursor() as cursor:
+        cursor.executemany(
+            f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
+            [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in items])
+    if charged:  # the first run of a month starts the count again; unused credits do not carry over
+        conn.execute('''UPDATE xm.app_preferences SET ai_review_credits_used=CASE WHEN ai_review_credits_month=%s
+            THEN ai_review_credits_used+1 ELSE 1 END, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')''',
+            (month, month))
+    else:  # company accounts do not choose a model; only the super admin's runs change the company's last model
+        conn.execute("UPDATE xm.app_preferences SET ai_review_model=%s WHERE company_id=current_setting('xm.workspace_id')", (scope.model,))
+    conn.commit()
+    return run_summary(conn, run_id)
+
+
 @router.post('/review-runs', status_code=202)
 def create_run(scope: ReviewScope, request: Request):
+    """Start a run. With "Accept: application/x-ndjson" the answer streams the counting progress, then the run."""
+    if wants_progress(request):
+        return progress_response(lambda conn: create_steps(conn, scope, request), 'run', 'Starting an AI Review failed')
     with connect() as conn:
-        # Serialize manual starts per company: concurrent tabs share the same balance.
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('xm.workspace_id'), 4053))")
-        if scope.request_id:
-            previous = conn.execute("SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id') AND request_id=%s", (scope.request_id,)).fetchone()
-            if previous:
-                return run_summary(conn, previous['id'])
-        charged = current_user(request)['role'] != 'admin'
-        if charged and review_credits(conn)['remaining'] <= 0:
-            raise HTTPException(409, 'Your company has no AI Review credits left. Contact your administrator.')
-        if scope.key_id and current_user(request)['role'] != 'admin':
-            raise HTTPException(403, 'Only the platform administrator can choose an API key.')
-        scope = apply_company_periods(scope, company_row(conn).get('matching_filter_defaults'))
-        scope = resolve_prompt(conn, scope, request)
-        key_id = resolve_key_id(conn, scope.key_id)
-        items, estimate, info = plan_run(conn, scope)
-        if not items:
-            raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
-        run_id = uuid.uuid4()
-        payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
-                   'model_label': model_label(scope.model), 'kind': estimate['model_kind'],
-                   'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
-                   'credits_charged': 1 if charged else 0}
-        conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
-          VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
-          (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(payload),
-           json.dumps(estimate, default=str), scope.request_id))
-        columns = ('run_id', 'company_id', *ITEM_COLUMNS)
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
-                [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in items])
-        conn.execute("UPDATE xm.app_preferences SET ai_review_model=%s WHERE company_id=current_setting('xm.workspace_id')", (scope.model,))
-        if charged:
-            conn.execute("UPDATE xm.app_preferences SET ai_review_credits_used=ai_review_credits_used+1 WHERE company_id=current_setting('xm.workspace_id')")
-        conn.commit()
-        return run_summary(conn, run_id)
+        return finish(create_steps(conn, scope, request))
 
 
-def review_credits(conn):
-    row = conn.execute("SELECT ai_review_credits_used AS used FROM xm.app_preferences WHERE company_id=current_setting('xm.workspace_id')").fetchone()
-    used = int(row['used']) if row else 0
-    return {'total': 40, 'used': used, 'remaining': max(0, 40 - used), 'cost_per_run': 1, 'resets_at': None}
+def credit_month(now=None):
+    """The credit month: credits refill on the 1st, Jakarta time."""
+    return (now or datetime.now(WIB)).astimezone(WIB).date().replace(day=1)
+
+
+def review_credits(conn, month=None):
+    month = month or credit_month()
+    row = conn.execute('''SELECT ai_review_credits_used AS used, ai_review_credits_month AS month FROM xm.app_preferences
+      WHERE company_id=current_setting('xm.workspace_id')''').fetchone()
+    used = int(row['used']) if row and row.get('month') == month else 0  # a count from an earlier month has expired
+    return {'total': MONTHLY_CREDITS, 'used': used, 'remaining': max(0, MONTHLY_CREDITS - used), 'cost_per_run': 1,
+            'max_pairs': USER_MAX_PAIRS, 'resets_at': datetime.combine(shift_month(month, 1), clock(), WIB).isoformat()}
 
 
 @router.get('/credits')
@@ -1010,7 +1216,7 @@ class Override(BaseModel):
 @router.put('/reviews/{review_id}/override')
 def override_review(review_id: int, payload: Override, request: Request):
     """An admin's decision for a pair. It applies to both directions of the same buyer/listing pair in the run
-    (the pair appears once under the listing's person and once under the buyer's); ``null`` returns to Jev's decision."""
+    (the pair appears once under the listing's person and once under the buyer's); ``null`` returns to the AI's decision."""
     user = current_user(request)
     with connect() as conn:
         row = conn.execute('''SELECT id,run_id,buyer_entity_id,listing_entity_id FROM xm.ai_reviews
@@ -1041,7 +1247,7 @@ class Lookup(BaseModel):
 
 @router.post('/reviews/lookup')
 def lookup_reviews(payload: Lookup):
-    """The latest finished review of each pair (newest run first), for the Jev badge on Match cards."""
+    """The latest finished review of each pair (newest run first), for the AI Review badge on Match cards."""
     if not payload.pairs:
         return {'reviews': []}
     buyers = [str(pair.buyer_entity_id) for pair in payload.pairs]
@@ -1049,14 +1255,14 @@ def lookup_reviews(payload: Lookup):
     with connect() as conn:
         rows = conn.execute('''SELECT DISTINCT ON (a.buyer_entity_id,a.listing_entity_id) a.id,a.run_id,a.buyer_entity_id,
             a.listing_entity_id,a.decision,a.override_decision,coalesce(a.override_decision,a.decision) effective_decision,
-            a.confidence,a.reasons,a.model,a.reviewed_at
+            a.confidence,a.reasons,a.model,a.reviewed_at,r.payload->>'model_label' AS run_model_label
           FROM xm.ai_reviews a JOIN xm.ai_review_runs r ON r.id=a.run_id
           JOIN unnest(%s::uuid[],%s::uuid[]) p(b,l) ON a.buyer_entity_id=p.b AND a.listing_entity_id=p.l
           WHERE a.company_id=current_setting('xm.workspace_id') AND a.status='done'
           ORDER BY a.buyer_entity_id,a.listing_entity_id,r.created_at DESC,a.override_decision IS NULL,a.id DESC''', (buyers, listings)).fetchall()
     for row in rows:
         row['confidence'] = float(row['confidence']) if row['confidence'] is not None else None
-        row['model_label'] = model_label(row['model'])
+        row['model_label'] = row.pop('run_model_label') or model_label(row['model'])
     return {'reviews': rows}
 
 
@@ -1079,7 +1285,7 @@ def _documents(conn, ids, entities):
 
 
 def approved_pairs(conn, run):
-    """[(direction, source, target, position)] of the pairs Jev recommended (or an admin set to recommend)."""
+    """[(direction, source, target, position)] of the pairs the AI recommended (or an admin set to recommend)."""
     rows = conn.execute('''SELECT * FROM xm.ai_reviews WHERE run_id=%s AND company_id=current_setting('xm.workspace_id')
       AND status='done' AND coalesce(override_decision,decision)='recommend' ORDER BY position''', (run['id'],)).fetchall()
     refs = [(row['source_document_id'], row['source_entity_id']) for row in rows] + \
@@ -1110,7 +1316,7 @@ def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'g
         selected = approved_pairs(conn, run)
         company = company_row(conn)
         if not selected:
-            raise HTTPException(404, 'Jev has not recommended any pair in this run yet.')
+            raise HTTPException(404, 'AI Review has not recommended any pair in this run yet.')
         group_by = company['listing_group_by'] or 'sender'
         people = selection_people(conn, selected, group_by)
     return people_file(people, group_by, company['company_name'], output, 'Saran-AI-Disetujui')
@@ -1151,6 +1357,8 @@ def call_model(secret, model, item, json_mode=True):
     payload = {'model': model, 'messages': messages_for(item), 'temperature': 0, 'max_tokens': MAX_OUTPUT_TOKENS, 'usage': {'include': True}}
     if json_mode:
         payload['response_format'] = {'type': 'json_object'}
+    if REASONING_EFFORT:
+        payload['reasoning'] = {'effort': REASONING_EFFORT}
     return post_openrouter(secret, CHAT_URL, payload, 'choices')
 
 
@@ -1354,7 +1562,7 @@ def review_loop():
             if process_next_review():
                 continue
         except Exception as exc:
-            print(f'Jev review chunk failed: {type(exc).__name__}: {exc}', flush=True)
+            print(f'AI Review chunk failed: {type(exc).__name__}: {exc}', flush=True)
         time.sleep(poll)
 
 

@@ -4,19 +4,21 @@
  * The company's sales watchlist: phone numbers whose listing stock is logged, and the sources
  * in Sales mode. Rows are added, edited and removed one at a time (POST/PATCH/DELETE
  * /stock/tracked/item); "Import from CSV / Excel" adds or replaces numbers from a spreadsheet, and
- * "Paste many numbers" replaces the whole list at once (both save with PUT /stock/tracked).
+ * "Paste many numbers" replaces the whole list at once (both save with PUT /stock/tracked). "Edit preference" sets the
+ * AI Review tolerances of one number (PUT /stock/tracked/preferences); matching keeps the company setting.
  */
 
 import { useMemo, useState } from 'react';
 import { Button, Description, Input, Label, Modal, TextArea, TextField, toast, type useOverlayState } from '@heroui/react';
-import { ClipboardPaste, FileSpreadsheet, Pencil, Plus, Trash2, UserRound } from 'lucide-react';
+import { ClipboardPaste, FileSpreadsheet, Pencil, Plus, SlidersHorizontal, Trash2, UserRound } from 'lucide-react';
 import { Collapsible, ConfirmDialog, EmptyState, Notice } from '@/components/app/primitives';
+import { PreferenceModal, preferenceSummary } from '@/components/app/sales-preference';
 import { useSaveNotice } from '@/components/settings/reprocess-banner';
 import { WatchlistImport } from '@/components/settings/watchlist-import';
 import { errorMessage, query } from '@/lib/api';
 import { cleanName, countLabel, formatPhone, normalizePhone, number } from '@/lib/format';
 import { useCompany } from '@/lib/session';
-import type { StockOverview, StockTracked } from '@/lib/types';
+import type { SalesPreferenceField, StockOverview, StockTracked } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { useApi } from '@/lib/workspace-context';
 
@@ -40,18 +42,21 @@ function useWatchlistNotice() {
 
 /**
  * The watchlist as a list with per-row editing, an "Add sales" form, "Import from CSV / Excel" and "Paste many numbers".
- * `onChange` receives the fresh overview after every saved change.
+ * `onChange` receives the fresh overview after every saved change. `companyTolerances` are the placeholders of "Edit preference".
  */
-export function TrackedManager({ items, maxTracked = DEFAULT_MAX, canEdit, onChange }: {
-  items: readonly StockTracked[]; maxTracked?: number; canEdit: boolean; onChange: (overview: StockOverview) => void;
+export function TrackedManager({ items, maxTracked = DEFAULT_MAX, canEdit, companyTolerances, onChange }: {
+  items: readonly StockTracked[]; maxTracked?: number; canEdit: boolean; companyTolerances?: Record<SalesPreferenceField, number>;
+  onChange: (overview: StockOverview) => void;
 }) {
   const api = useApi();
   const announce = useWatchlistNotice();
   const [editing, setEditing] = useState<string | null>(null);
+  const [preferring, setPreferring] = useState<string | null>(null);
   const [removing, setRemoving] = useState<StockTracked | null>(null);
   const [busy, setBusy] = useState('');
   const [importing, setImporting] = useState(false);
   const full = items.length >= maxTracked;
+  const preferItem = items.find((item) => item.phone === preferring) ?? null;
 
   async function remove() {
     if (!removing) return;
@@ -92,9 +97,17 @@ export function TrackedManager({ items, maxTracked = DEFAULT_MAX, canEdit, onCha
               <div className="min-w-0 flex-1">
                 <p className="truncate text-body font-semibold text-foreground">{salesName(item)}</p>
                 <p className="flex flex-wrap gap-x-2 text-sm text-muted tabular-nums"><span className="whitespace-nowrap">{formatPhone(item.phone)}</span><span className="whitespace-nowrap">{number(item.counts.ready)} ready</span></p>
+                {preferenceSummary(item.preferences) && (
+                  <p className="mt-0.5 flex items-center gap-1.5 text-caption text-accent tabular-nums">
+                    <SlidersHorizontal className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">AI Review: {preferenceSummary(item.preferences)}</span>
+                  </p>
+                )}
               </div>
               {canEdit && (
-                <div className="-mr-2 flex shrink-0">
+                <div className="-mr-2 flex shrink-0 items-center">
+                  <Button variant="ghost" size="sm" isDisabled={!!busy} aria-label={`Edit preference for ${salesName(item)}`} onPress={() => setPreferring(item.phone)}>
+                    <SlidersHorizontal className="size-4" aria-hidden="true" /><span className="hidden sm:inline">Edit preference</span>
+                  </Button>
                   <Button isIconOnly variant="ghost" isDisabled={!!busy} aria-label={`Edit ${salesName(item)}`} onPress={() => setEditing(item.phone)}><Pencil className="size-4" /></Button>
                   <Button isIconOnly variant="ghost" isDisabled={!!busy} aria-label={`Remove ${salesName(item)}`} onPress={() => setRemoving(item)}><Trash2 className="size-4" /></Button>
                 </div>
@@ -130,6 +143,20 @@ export function TrackedManager({ items, maxTracked = DEFAULT_MAX, canEdit, onCha
           </Collapsible>
         </>
       )}
+
+      <PreferenceModal sales={preferItem ? { name: salesName(preferItem), phone: preferItem.phone, preferences: preferItem.preferences } : null}
+        company={companyTolerances} busy={busy === 'preference'} onClose={() => setPreferring(null)}
+        onSubmit={async (preferences) => {
+          if (!preferItem) return false;
+          setBusy('preference');
+          try {
+            onChange(await api.put<StockOverview>('/stock/tracked/preferences', { phone: preferItem.phone, preferences }));
+            const name = salesName(preferItem);
+            announce(Object.values(preferences).some((value) => value != null) ? `${name}: preference saved` : `${name} follows the company setting`, false);
+            setPreferring(null);
+            return true;
+          } catch (reason) { toast.danger(errorMessage(reason, 'The preference could not be saved. Please try again.')); return false; } finally { setBusy(''); }
+        }} />
 
       <ConfirmDialog open={!!removing} onOpenChange={(open) => { if (!open) setRemoving(null); }} title={`Remove ${removing ? salesName(removing) : 'this number'}?`}
         confirmLabel="Remove from watchlist" busy={busy === 'remove'} onConfirm={() => void remove()}>
@@ -235,20 +262,25 @@ function BulkForm({ current, maxTracked, onSaved }: { current: readonly StockTra
 }
 
 /** The watchlist in a dialog (used on the Sales stock page). Keeps the props of the earlier bulk editor. */
-export function TrackedEditor({ state, current, onSaved }: { state: ReturnType<typeof useOverlayState>; current: StockTracked[]; onSaved: () => void }) {
+export function TrackedEditor({ state, current, companyTolerances, onSaved }: {
+  state: ReturnType<typeof useOverlayState>; current: StockTracked[]; companyTolerances?: Record<SalesPreferenceField, number>; onSaved: () => void;
+}) {
   return (
     <Modal.Backdrop isOpen={state.isOpen} onOpenChange={(open) => state.setOpen(open)}>
       <Modal.Container size="lg" scroll="inside">
         {/* Mounted each time the dialog opens, so it always starts from what is saved. */}
-        <Modal.Dialog>{state.isOpen && <TrackedDialogBody current={current} onSaved={onSaved} />}</Modal.Dialog>
+        <Modal.Dialog>{state.isOpen && <TrackedDialogBody current={current} companyTolerances={companyTolerances} onSaved={onSaved} />}</Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
   );
 }
 
-function TrackedDialogBody({ current, onSaved }: { current: StockTracked[]; onSaved: () => void }) {
+function TrackedDialogBody({ current, companyTolerances, onSaved }: {
+  current: StockTracked[]; companyTolerances?: Record<SalesPreferenceField, number>; onSaved: () => void;
+}) {
   const [items, setItems] = useState<readonly StockTracked[]>(current);
   const [max, setMax] = useState(DEFAULT_MAX);
+  const [company, setCompany] = useState(companyTolerances);
   return (
     <>
       <Modal.CloseTrigger />
@@ -257,7 +289,8 @@ function TrackedDialogBody({ current, onSaved }: { current: StockTracked[]; onSa
       </Modal.Header>
       <Modal.Body className="space-y-4">
         <p className="text-sm leading-relaxed text-muted">For the whole company. Listings that show one of these numbers are counted on every upload. In Sales mode, only their buyers and listings are matched.</p>
-        <TrackedManager items={items} maxTracked={max} canEdit onChange={(overview) => { setItems(overview.tracked); setMax(overview.max_tracked || DEFAULT_MAX); onSaved(); }} />
+        <TrackedManager items={items} maxTracked={max} canEdit companyTolerances={company}
+          onChange={(overview) => { setItems(overview.tracked); setMax(overview.max_tracked || DEFAULT_MAX); setCompany(overview.company_tolerances); onSaved(); }} />
       </Modal.Body>
       <Modal.Footer>
         <Button slot="close" variant="secondary">Done</Button>

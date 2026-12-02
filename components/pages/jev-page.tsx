@@ -1,14 +1,13 @@
 'use client';
 
-import { useState } from 'react';
 import { Button, Chip } from '@heroui/react';
 import { Bot, ChevronRight, KeyRound, RefreshCw } from 'lucide-react';
 import { EmptyState, ErrorNotice, LoadingRows, Notice, PageHeader, Panel } from '@/components/app/primitives';
-import { NewReview } from '@/components/jev/new-review';
-import { PairHistory } from '@/components/jev/pair-history';
-import { RunView } from '@/components/jev/run-view';
+import { NewReview } from '@/components/ai-review/new-review';
+import { PairHistory } from '@/components/ai-review/pair-history';
+import { RunView } from '@/components/ai-review/run-view';
 import { countLabel, number, relativeDateTime } from '@/lib/format';
-import { RUN_STATUS_COLORS, RUN_STATUS_LABELS, isActiveRun } from '@/lib/jev';
+import { RUN_STATUS_COLORS, RUN_STATUS_LABELS, isActiveRun, reviewTitle } from '@/lib/jev';
 import { useUsdPricing } from '@/lib/usd-rate';
 import { ROUTES, ROUTE_PARAMS, useRoute, type Navigate } from '@/lib/router';
 import { useCompany, useSession } from '@/lib/session';
@@ -42,24 +41,24 @@ function Overview({ onOpenRun, onOpenKeys, onHistory, onPage }: { onPage: (page:
   const api = useApi();
   const { user } = useSession();
   const technical = user.role === 'admin';
-  // "Reload" asks the server to fetch the OpenRouter list again instead of its one-hour copy.
-  const [forced, setForced] = useState(0);
-  const models = useData((signal) => api.get<AiModels>(`/ai/models${forced ? '?refresh=true' : ''}`, signal), [forced]);
+  // The AI Review model list is short and kept in the database: no OpenRouter call while the page opens. Only the super
+  // admin sees and chooses the model; company accounts use the default model.
+  const models = useData((signal) => api.get<AiModels>('/ai/models', signal), [technical], technical);
   const keys = useData((signal) => api.get<{ keys: AiKey[] }>('/ai/keys', signal), [technical], technical);
   const keyList = keys.data?.keys ?? [];
 
   return (
     <div className="space-y-6">
       <PageHeader title="AI Review" actions={<Button variant="secondary" onPress={onHistory}>Matching history</Button>}
-        description="Jev is an AI reviewer. It reads the pairs the matching rules found, the way an experienced agent would, and tells you which ones are worth recommending." />
+        description="An AI second opinion on the pairs the matching rules found. It reads both messages the way an experienced agent would, knows your location table, distances and glossary, and tells you which pairs are worth recommending." />
       {technical && keys.data && keyList.length === 0 && (
         <Notice status="warning" title="Add an OpenRouter API key first" action={<Button size="sm" onPress={onOpenKeys}><KeyRound className="size-4" aria-hidden="true" />Open AI keys</Button>}>
-          Jev uses your company’s OpenRouter account. Keys are stored encrypted and are never shown again.
+          AI Review uses your company’s OpenRouter account. Keys are stored encrypted and are never shown again.
         </Notice>
       )}
       <ErrorNotice message={keys.error} onRetry={keys.reload} title="The API keys could not be loaded" />
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_22rem]">
-        <NewReview models={models.data} modelsError={models.error} modelsLoading={models.loading} reloadModels={() => setForced((value) => value + 1)}
+        <NewReview models={models.data} modelsError={models.error} modelsLoading={models.loading} reloadModels={models.reload}
           keys={keyList} onStarted={(run) => onOpenRun(run.id)} onOpenKeys={onOpenKeys} />
         <ReviewList page={1} onPage={onPage} onOpenRun={onOpenRun} />
       </div>
@@ -91,7 +90,7 @@ function ReviewList({ page, archive = false, onPage, onOpenRun }: {
                   <button type="button" onClick={() => onOpenRun(run.id)} className="flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-surface-secondary/70 sm:px-6">
                     <span className="min-w-0 flex-1 space-y-1">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-semibold text-foreground">{run.model_label}</span>
+                        <span className="truncate text-sm font-semibold text-foreground">{reviewTitle(run, technical)}</span>
                         <Chip size="sm" variant="soft" color={RUN_STATUS_COLORS[run.status]}>{RUN_STATUS_LABELS[run.status]}</Chip>
                       </span>
                       <span className="block text-caption text-muted">{relativeDateTime(run.created_at)}{run.created_by_name ? ` · ${run.created_by_name}` : ''}</span>

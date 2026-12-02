@@ -36,6 +36,22 @@ class ReportPDFTests(unittest.TestCase):
         self.assertIn('Baris 099', pdf.pages[1].extract_text())
         self.assertIn('Belum ada kecocokan.', pdf.pages[2].extract_text())
 
+    def test_custom_pages_add_the_offer_heading_and_both_codes(self):
+        buyer = {**listing('Cari rumah Citraland'), 'public_id': 'B-AB880'}
+        home = {**listing('Dijual rumah Graha Famili'), 'public_id': 'L-BV024'}
+        for direction, source, target in (('buyer', buyer, home), ('property', home, buyer)):
+            with self.subTest(direction=direction):
+                pdf = self.read([(source, {**target, 'status': 'custom', 'score': 70}),
+                                 (source, {**target, 'status': 'warm', 'score': 75}),
+                                 (source, None)], direction)
+                custom, warm, unmatched = (page.extract_text() for page in pdf.pages)
+                self.assertIn('Mungkin Bisa di Tawarkan', custom)
+                # Buyer first on both sides of the export, in the requested format.
+                self.assertIn('ID Buyer - B-AB880     |     ID - Listing - L-BV024', custom)
+                for text in (warm, unmatched):
+                    self.assertNotIn('Mungkin Bisa di Tawarkan', text)
+                    self.assertNotIn('ID Buyer -', text)
+
     def test_body_defaults_to_11pt_and_shrinks_only_the_long_column(self):
         long_text = '\n'.join(f'LONG {i}: Semua informasi listing harus tetap tercetak.' for i in range(90))
         page = self.read([(listing('SHORT body stays eleven'), listing(long_text))]).pages[0]
@@ -96,11 +112,28 @@ class ReportPDFTests(unittest.TestCase):
         self.assertEqual(pair_status({'score': 65}), 'warm')
         self.assertEqual(pair_status(None), 'unmatched')
 
-    def test_no_green_contact_for_missing_target_phone_or_unmatched_source(self):
-        for target in [None, listing('No phone', '')]:
-            page = self.read([(listing('Source has phone'), target)]).pages[0]
-            self.assertEqual(len(page.get('/Annots', [])), 0)
-            self.assertNotIn('WhatsApp:', page.extract_text())
+    def test_green_contact_on_every_matched_page_with_the_follow_up_text(self):
+        # The signature phone first, then the poster's WhatsApp number, then WhatsApp's contact picker: never without
+        # a button or without the text. An unmatched source has nobody to contact.
+        cases = [(listing('Signed', '082222222222'), 'WhatsApp: +6282222222222', 'https://wa.me/6282222222222?text='),
+                 ({**listing('Unsigned', ''), 'author': '~ Andi, +62 813-3333-4444'}, 'WhatsApp: +6281333334444', 'https://wa.me/6281333334444?text='),
+                 ({**listing('Only in the list', None), 'contact_phones': ['085555555555']}, 'WhatsApp: +6285555555555', 'https://wa.me/6285555555555?text='),
+                 ({**listing('Saved contact', ''), 'author': '~ Budi'}, 'WhatsApp: pilih kontak', 'https://wa.me/?text='),
+                 (listing('No author at all', ''), 'WhatsApp: pilih kontak', 'https://wa.me/?text=')]
+        pdf = self.read([(listing('Source has phone'), target) for target, _, _ in cases])
+        for page, (target, label, url) in zip(pdf.pages, cases):
+            with self.subTest(label=label, text=target['raw_text']):
+                links = [a.get_object() for a in page.get('/Annots', [])]
+                self.assertEqual(len(links), 1)
+                self.assertGreater(float(links[0]['/Rect'][0]), A4[0] / 2)
+                self.assertTrue(links[0]['/A']['/URI'].startswith(url), links[0]['/A']['/URI'])
+                message = unquote(links[0]['/A']['/URI'])
+                self.assertIn('saya ingin menindaklanjuti listing properti', message)
+                self.assertIn(target['raw_text'], message)
+                self.assertIn(label, page.extract_text())
+        unmatched = self.read([(listing('Source has phone'), None)]).pages[0]
+        self.assertEqual(len(unmatched.get('/Annots', [])), 0)
+        self.assertNotIn('WhatsApp:', unmatched.extract_text())
 
 
 class ReportLayoutTests(unittest.TestCase):

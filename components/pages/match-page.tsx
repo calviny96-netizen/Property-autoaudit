@@ -11,7 +11,7 @@ import { PRESET_LABELS, PeriodPicker, periodFor, periodPresets, type Period, typ
 import { useStatusActions } from '@/components/app/status-menu';
 import { PartText, PurposeTags, RecommendationCard, SourceCard, StrictNote } from '@/components/match/cards';
 import { ExportAllModal } from '@/components/match/export-all-modal';
-import { JevMatchBadge } from '@/components/jev/jev-badge';
+import { JevMatchBadge } from '@/components/ai-review/jev-badge';
 import { SelectionTray } from '@/components/match/selection-tray';
 import { errorMessage, isAbort, query } from '@/lib/api';
 import {

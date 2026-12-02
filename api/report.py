@@ -12,6 +12,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.colors import HexColor
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase.pdfmetrics import stringWidth
+from ownership import sender_number
 from parser import clean_text, split_contact
 
 
@@ -164,16 +165,29 @@ def message_text(row, signature=True):
     return row['segment_text'].strip() + ('\n\n' + contact if contact else '')
 
 
+def whatsapp_phone(row):
+    """The number the green WhatsApp button calls: the phone in the message's signature, else the WhatsApp number of the
+    member who posted it (author "~ Andi, +62 812-3456-7890"); '' when neither is known."""
+    for value in (row.get('contact_phone'), *(row.get('contact_phones') or [])):
+        phone = ''.join(c for c in str(value or '') if c.isdigit())
+        if phone.startswith('0'):
+            phone = '62' + phone[1:]
+        elif phone.startswith('8'):
+            phone = '62' + phone
+        if phone:
+            return phone
+    return sender_number(row.get('author'))
+
+
 def contact_url(row, kind):
-    phone = ''.join(c for c in row['contact_phone'] if c.isdigit())
-    if phone.startswith('0'): phone = '62' + phone[1:]
-    elif phone.startswith('8'): phone = '62' + phone
+    """wa.me link with the follow-up text. Without any known number WhatsApp opens its contact picker with the text."""
+    phone = whatsapp_phone(row)
     message = (f"Halo {row.get('contact_name') or 'Bapak/Ibu'}, saya ingin menindaklanjuti "
                f"{'kebutuhan properti' if kind == 'buyer' else 'listing properti'} yang Anda bagikan:\n\n"
                f"{message_text(row, signature=False)[:500]}\n\n"
                "Apakah masih tersedia? Saya memiliki calon pasangan yang sesuai. "
                "Boleh saya meminta informasi lebih lanjut? Terima kasih.")
-    return 'https://wa.me/' + phone + '?text=' + quote(message, safe='')
+    return 'https://wa.me/' + phone + '?text=' + quote(message, safe='')  # wa.me/?text=… when phone is ''
 
 
 BODY_FONT_SIZE = 11
@@ -202,6 +216,11 @@ CALLOUT_MIN_SIZE = 4  # only reached by an unusually long list of reasons
 CALLOUT_MAX_HEIGHT = 150
 CALLOUT_ICON = 15
 CALLOUT_ITEM_GAP = 3
+# Custom pages: a heading saying the pair may still be offered, then the buyer and listing codes, between the reasons
+# callout and the column labels. The labels and texts move down by CUSTOM_BLOCK_HEIGHT.
+CUSTOM_HEADING = 'Mungkin Bisa di Tawarkan'
+CUSTOM_HEADING_SIZE = 16  # heading 2
+CUSTOM_BLOCK_HEIGHT = 46
 
 
 # ---------------------------------------------------------------- text helpers
@@ -655,6 +674,29 @@ def draw_callout(pdf, items, top, title=CALLOUT_TITLE):
     return bottom
 
 
+def custom_ids(source, target, direction):
+    """(buyer code, listing code) of a pair page, whichever side the page starts from."""
+    buyer, listing = (source, target) if direction == 'buyer' else (target, source)
+    return (buyer or {}).get('public_id') or '-', (listing or {}).get('public_id') or '-'
+
+
+def custom_id_line(buyer_id, listing_id):
+    return f'ID Buyer - {buyer_id}     |     ID - Listing - {listing_id}'
+
+
+def draw_custom_heading(pdf, buyer_id, listing_id, top):
+    """Custom pages: bold "Mungkin Bisa di Tawarkan" and the buyer and listing codes under it; returns the bottom edge."""
+    pdf.saveState()
+    pdf.setFillColor(HexColor(STATUS_BARS['custom'][1]))
+    pdf.setFont('Helvetica-Bold', CUSTOM_HEADING_SIZE)
+    pdf.drawString(MARGIN, top - CUSTOM_HEADING_SIZE, CUSTOM_HEADING)
+    pdf.setFillColor(HexColor('#1645a0'))
+    pdf.setFont('Helvetica-Bold', 11)
+    pdf.drawString(MARGIN, top - CUSTOM_HEADING_SIZE - 18, latin(custom_id_line(buyer_id, listing_id)))
+    pdf.restoreState()
+    return top - CUSTOM_BLOCK_HEIGHT
+
+
 def evidence(source, target, direction):
     """Highlight spans for the (source, target) texts as printed; empty when anything is unexpected."""
     if not target:
@@ -880,7 +922,8 @@ def build_report(pairs, direction, section=None, cover=None, first_pair=1, combi
             draw_direction(pdf, direction, right - width + 8, PAGE_HEIGHT - 75.5, 'Helvetica-Bold', 8.5, style['text'])
         pdf.setStrokeColor(HexColor('#dbe3ef'))
         pdf.line(MARGIN, PAGE_HEIGHT - 85, right, PAGE_HEIGHT - 85)
-        status_bar(pdf, pair_status(target), first_pair + index - 1 if section is not None else None, direction if combined else None,
+        status = pair_status(target)
+        status_bar(pdf, status, first_pair + index - 1 if section is not None else None, direction if combined else None,
                    ownership_label(target, direction, company_name))
         label_y, body_top = LABEL_Y, BODY_TOP
         jev = jev_callout(target)
@@ -889,6 +932,10 @@ def build_report(pairs, direction, section=None, cover=None, first_pair=1, combi
             bottom = draw_callout(pdf, items, STATUS_BAR_Y - CALLOUT_GAP, title=jev[0] if jev else CALLOUT_TITLE)
             label_y = bottom - 10 - 32
             body_top = label_y - (LABEL_Y - BODY_TOP)
+        if status == 'custom':
+            # Right above the "Buyer request" / "Property listing" labels; the labels and texts move down.
+            draw_custom_heading(pdf, *custom_ids(source, target, direction), label_y + 32 + 2)
+            label_y, body_top = label_y - CUSTOM_BLOCK_HEIGHT, body_top - CUSTOM_BLOCK_HEIGHT
         ids = [source.get('public_id'), target.get('public_id') if target else None]
         timestamps = [last_updated_at(source), last_updated_at(target)]
         texts = [message_text(source), message_text(target) if target else 'Belum ada kecocokan.']
@@ -908,19 +955,16 @@ def build_report(pairs, direction, section=None, cover=None, first_pair=1, combi
             paragraph, used_height = fit_paragraph(texts[col], height=body_top - BODY_BOTTOM, label=part_labels[col], highlights=marks[col])
             paragraph.drawOn(pdf, x + 12, body_top - used_height)
 
-        # Only the recommendation on the right has a WhatsApp action.
-        if target and target.get('contact_phone'):
+        # Only the recommendation on the right has a WhatsApp action, on every page that has one: the signature phone,
+        # else the poster's WhatsApp number, else WhatsApp's contact picker; always with the follow-up text.
+        if target:
             x = MARGIN + COLUMN_WIDTH + COLUMN_GAP + 12
-            phone = ''.join(c for c in target['contact_phone'] if c.isdigit())
-            if phone.startswith('0'):
-                phone = '62' + phone[1:]
-            elif phone.startswith('8'):
-                phone = '62' + phone
+            phone = whatsapp_phone(target)
             pdf.setFillColor(HexColor('#146348'))
             pdf.roundRect(x, BUTTON_Y, TEXT_WIDTH, 25, 5, fill=1, stroke=0)
             pdf.setFillColor(HexColor('#ffffff'))
             pdf.setFont('Helvetica-Bold', 11)
-            pdf.drawString(x + 10, BUTTON_Y + 8, 'WhatsApp: +' + phone)
+            pdf.drawString(x + 10, BUTTON_Y + 8, 'WhatsApp: +' + phone if phone else 'WhatsApp: pilih kontak')
             pdf.linkURL(contact_url(target, 'property' if direction == 'buyer' else 'buyer'),
                         (x, BUTTON_Y, x + TEXT_WIDTH, BUTTON_Y + 25), relative=0)
         if section is None:

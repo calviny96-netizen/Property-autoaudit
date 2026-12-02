@@ -26,7 +26,8 @@ export function SalesTab({ navigate }: { navigate?: Navigate }) {
       >
         <ErrorNotice message={overview.error} onRetry={overview.reload} />
         {overview.loading && !overview.data ? <SkeletonList rows={2} /> : overview.data && (
-          <TrackedManager items={tracked} maxTracked={overview.data.max_tracked} canEdit={admin} onChange={(next) => overview.setData(next)} />
+          <TrackedManager items={tracked} maxTracked={overview.data.max_tracked} canEdit={admin} companyTolerances={overview.data.company_tolerances}
+            onChange={(next) => overview.setData(next)} />
         )}
         {!admin && <p className="mt-4 text-caption text-muted">Only company admins can change the watchlist.</p>}
         {tracked.length > 0 && <Button className="mt-4" variant="tertiary" onPress={() => navigate?.(ROUTES.stock)}>Open Sales stock<ArrowRight className="size-4" aria-hidden="true" /></Button>}

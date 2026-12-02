@@ -16,6 +16,7 @@ from auth import current_user
 from db import connect
 from entities import GROUP_KEY
 from parser import normalize_phone
+from review_context import PREFERENCE_FIELDS, company_tolerances
 from tenant import workspace_id
 from runtime_cache import invalidate_stats
 from sheet_import import MAX_BYTES, SheetImportError, read_sheets
@@ -114,7 +115,8 @@ class TrackedPayload(BaseModel):
 
 def _overview(conn, company_id):
     tracked_rows = conn.execute(
-        'SELECT phone, label, created_at FROM xm.tracked_sales WHERE company_id = %s ORDER BY created_at, phone', (company_id,)).fetchall()
+        'SELECT phone, label, created_at, ' + ', '.join(PREFERENCE_FIELDS) + ' FROM xm.tracked_sales WHERE company_id = %s ORDER BY created_at, phone',
+        (company_id,)).fetchall()
     phones = [row['phone'] for row in tracked_rows]
     counts = phone_counts(conn, company_id, phones)
     week_ago = datetime.now(WIB).replace(tzinfo=None) - timedelta(days=7)
@@ -143,10 +145,13 @@ def _overview(conn, company_id):
             'counts': {**c, 'total': c['ready'] + c['on_hold'] + c['sold']},
             'new_7d': extra.get('new_7d') or 0, 'last_posted_at': extra.get('last_posted_at'),
             'history': spark.get(row['phone'], []), 'tracked_since': row['created_at'],
+            'preferences': {field: float(row[field]) if row[field] is not None else None for field in PREFERENCE_FIELDS},
         })
     totals = {key: sum(item['counts'][key] for item in items) for key in (*STATUS_KEYS, 'total')}
     last = conn.execute('SELECT max(logged_at) AS at FROM xm.stock_log WHERE company_id = %s', (company_id,)).fetchone()
-    return {'tracked': items, 'totals': totals, 'last_logged_at': last['at'] if last else None, 'max_tracked': MAX_TRACKED}
+    settings = conn.execute('SELECT * FROM xm.match_settings WHERE company_id=%s', (company_id,)).fetchone()
+    return {'tracked': items, 'totals': totals, 'last_logged_at': last['at'] if last else None, 'max_tracked': MAX_TRACKED,
+            'company_tolerances': company_tolerances(settings)}
 
 
 @router.get('/overview')
@@ -297,6 +302,38 @@ def edit_tracked(payload: TrackedEdit):
         result = _overview(conn, company_id)
     invalidate_stats(company_id)
     return result
+
+
+class TrackedPreferences(BaseModel):
+    """AI Review tolerances of one sales number in % (0–100); null = follow the company's setting."""
+    price_up_pct: float | None = Field(default=None, ge=0, le=100)
+    land_down_pct: float | None = Field(default=None, ge=0, le=100)
+    land_up_pct: float | None = Field(default=None, ge=0, le=100)
+    building_down_pct: float | None = Field(default=None, ge=0, le=100)
+    building_up_pct: float | None = Field(default=None, ge=0, le=100)
+
+
+class TrackedPreferenceEdit(BaseModel):
+    phone: str = Field(min_length=1, max_length=40)
+    preferences: TrackedPreferences
+
+
+@router.put('/tracked/preferences')
+def save_preferences(payload: TrackedPreferenceEdit):
+    """Set the AI Review tolerances of one watchlist number (all null = the company's settings again). Only AI Review
+    reads them, so matches stay as they are and nothing needs reprocessing. Company admins only (access.py)."""
+    phone = normalize_phone(payload.phone)
+    values = payload.preferences.model_dump()
+    company_id = workspace_id()
+    with connect() as conn:
+        _lock_watchlist(conn)
+        updated = conn.execute(
+            'UPDATE xm.tracked_sales SET ' + ', '.join(f'{field}=%s' for field in PREFERENCE_FIELDS) + ' WHERE company_id=%s AND phone=%s',
+            (*(values[field] for field in PREFERENCE_FIELDS), company_id, phone)).rowcount
+        if not updated:
+            raise HTTPException(404, 'This number is not on the watchlist.')
+        conn.commit()
+        return _overview(conn, company_id)
 
 
 @router.delete('/tracked/item')

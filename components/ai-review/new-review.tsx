@@ -2,18 +2,18 @@
 
 import { useMemo, useRef, useState } from 'react';
 import { Button, Input, Label, ListBox, SearchField, Select, TextField, toast } from '@heroui/react';
-import { Bot, KeyRound, Play, UsersRound } from 'lucide-react';
+import { Bot, Calculator, KeyRound, Play, UsersRound } from 'lucide-react';
 import {
   Collapsible, EmptyState, ErrorNotice, FilterGroup, Notice, Panel, Segmented, StatusBadge, StatusFilter,
 } from '@/components/app/primitives';
 import { PeriodPicker, periodFor, periodPresets, type Period } from '@/components/app/period-picker';
-import { PromptPicker } from '@/components/jev/prompt-picker';
-import { ModelPicker } from '@/components/jev/model-picker';
+import { PromptPicker } from '@/components/ai-review/prompt-picker';
+import { ModelPicker } from '@/components/ai-review/model-picker';
 import { errorMessage, readResponse } from '@/lib/api';
-import { countLabel, number } from '@/lib/format';
+import { countLabel, dateOnly, number } from '@/lib/format';
 import { useUsdPricing } from '@/lib/usd-rate';
 import type { AiKey, AiModels, ExportPlan, JevDirections, JevEstimate, JevRun, JevScope, MatchStatus, Temperature } from '@/lib/types';
-import { useData, useDebounced } from '@/lib/use-data';
+import { useData } from '@/lib/use-data';
 import { cn } from '@/lib/utils';
 import { useCompany, useSession } from '@/lib/session';
 import { useApi, useWorkspaceFetch } from '@/lib/workspace-context';
@@ -24,24 +24,28 @@ const DIRECTION_OPTIONS: { id: JevDirections; label: string }[] = [
   { id: 'both', label: 'Both directions' }, { id: 'property', label: 'Listing → Buyer' }, { id: 'buyer', label: 'Buyer → Listing' },
 ];
 const ROWS = 100;
+/** Company accounts: the fixed number of pairs one review covers (the server enforces it too). */
+const USER_MAX_PAIRS = 100;
 
-async function readEstimate(response: Response, onProgress: (percent: number) => void): Promise<JevEstimate> {
+/** Reads a progress stream ({"progress": n} lines, then {key: value} or {"error": ...}) from estimate / start. */
+async function readProgress<T>(response: Response, key: 'estimate' | 'run', onProgress: (percent: number) => void): Promise<T> {
   if (!response.ok || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
-    return readResponse<JevEstimate>(response);
+    return readResponse<T>(response);
   }
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) throw new Error('Counting was interrupted. Please retry.');
+      if (done) throw new Error('The connection was interrupted. Please try again.');
       const lines = (pending + value).split('\n');
       pending = lines.pop() ?? '';
       for (const line of lines) {
+        if (!line.trim()) continue;
         const event = JSON.parse(line);
         if (event.error) throw new Error(event.error);
         onProgress(event.progress);
-        if (event.estimate) return event.estimate;
+        if (event[key]) return event[key] as T;
       }
     }
   } finally {
@@ -49,7 +53,8 @@ async function readEstimate(response: Response, onProgress: (percent: number) =>
   }
 }
 
-/** Choose model, key and scope; see what it costs; start a review run. */
+/** Fill in the form (model, dates, statuses, how many pairs), then "Start AI Review". Nothing is counted while the
+ *  form changes; the pairs are counted once, when the review starts (the super admin can ask for a cost estimate). */
 export function NewReview({ models, modelsError, modelsLoading, reloadModels, keys, onStarted, onOpenKeys }: {
   models?: AiModels; modelsError?: string; modelsLoading?: boolean; reloadModels: () => void;
   keys: AiKey[]; onStarted: (run: JevRun) => void; onOpenKeys: () => void;
@@ -58,10 +63,12 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const { user } = useSession();
   const { company } = useCompany();
   const technical = user.role === 'admin';
-  const credits = useData((signal) => api.get<{ total: number; remaining: number; used: number }>('/ai/credits', signal), []);
+  const credits = useData((signal) => api.get<AiCredits>('/ai/credits', signal), []);
   const attempt = useRef<{ scope: string; id: string } | null>(null);
   const [modelChoice, setModel] = useState<string | null>(null);
-  const model = modelChoice ?? models?.default_model ?? 'z-ai/glm-5.3-flash';
+  // Company accounts never see or choose the model: their runs use the default model the server picks.
+  const model = modelChoice ?? models?.last_model ?? models?.default_model ?? 'z-ai/glm-5.3-flash';
+  const modelListed = !technical || !models || models.presets.some((entry) => entry.id === model);
   const [keyChoice, setKey] = useState<string | null>(null);
   const keyId = keyChoice && keys.some((key) => key.id === keyChoice) ? keyChoice : keys.find((key) => key.is_default)?.id ?? keys[0]?.id ?? '';
   const [customPrompt, setCustomPrompt] = useState('');
@@ -75,7 +82,8 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
 
-  const limit = Number(maxPairs);
+  // Company accounts review at most 100 pairs per run (fixed); the super admin chooses up to 2,000.
+  const limit = technical ? Number(maxPairs) : USER_MAX_PAIRS;
   const limitOk = Number.isInteger(limit) && limit >= 1 && limit <= 2000;
   const periods = useMemo(() => ({
     buyer_date_from: buyerPeriod.from, buyer_date_to: buyerPeriod.to, listing_date_from: listingPeriod.from, listing_date_to: listingPeriod.to,
@@ -91,60 +99,65 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const groupKeys = useMemo(() => (picked ? Array.from(picked) : undefined), [picked]);
 
   const scope: JevScope = useMemo(() => ({
-    source: 'match', custom_prompt: customPrompt, model, key_id: technical ? keyId || undefined : undefined, directions, statuses, max_pairs: limitOk ? limit : 100,
+    source: 'match', custom_prompt: customPrompt, ...(technical ? { model, key_id: keyId || undefined } : {}), directions, statuses, max_pairs: limitOk ? limit : USER_MAX_PAIRS,
     buyer_date_from: periods.buyer_date_from, buyer_date_to: periods.buyer_date_to,
     listing_date_from: periods.listing_date_from, listing_date_to: periods.listing_date_to,
     ...(groupKeys ? { group_keys: groupKeys } : {}),
   }), [customPrompt, model, keyId, technical, directions, statuses, limit, limitOk, periods, groupKeys]);
-  const debounced = useDebounced(scope, 450);
   const workspaceFetch = useWorkspaceFetch();
+  const fingerprint = JSON.stringify(scope);
   const [progress, setProgress] = useState(0);
-  const estimate = useData(async (signal) => {
+  // The super admin's optional cost estimate, for the form as it was when "Estimate cost" was pressed.
+  const [estimate, setEstimate] = useState<{ scope: string; data?: JevEstimate; error: string } | null>(null);
+  const [estimating, setEstimating] = useState(false);
+
+  async function progressCall<T>(path: string, body: object, key: 'estimate' | 'run') {
     setProgress(0);
-    const response = await workspaceFetch('/ai/review-runs/estimate', {
-      method: 'POST', signal, headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
-      body: JSON.stringify({ ...debounced, key_id: undefined }),
+    const response = await workspaceFetch(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body),
     });
-    return readEstimate(response, (value) => { if (!signal.aborted) setProgress(value); });
-  }, [debounced], limitOk && !(groupKeys && groupKeys.length === 0));
-  const stale = debounced !== scope;
+    return readProgress<T>(response, key, setProgress);
+  }
+
+  async function estimateCost() {
+    if (estimating || starting) return;
+    setEstimating(true); setEstimate(null);
+    try {
+      setEstimate({ scope: fingerprint, data: await progressCall<JevEstimate>('/ai/review-runs/estimate', { ...scope, key_id: undefined }, 'estimate'), error: '' });
+    } catch (reason) { setEstimate({ scope: fingerprint, error: errorMessage(reason, 'The estimate could not be made. Please try again.') }); } finally { setEstimating(false); }
+  }
 
   async function start() {
-    if (starting || (technical && !keyId)) return;
+    if (starting || estimating || (technical && !keyId)) return;
     setStarting(true); setStartError('');
     try {
-      const fingerprint = JSON.stringify(scope);
       if (!attempt.current || attempt.current.scope !== fingerprint) attempt.current = { scope: fingerprint, id: crypto.randomUUID() };
-      const run = await api.post<JevRun>('/ai/review-runs', { ...scope, request_id: attempt.current.id });
+      const run = await progressCall<JevRun>('/ai/review-runs', { ...scope, request_id: attempt.current.id }, 'run');
       attempt.current = null;
       toast.success('AI Review started', { description: `${countLabel(run.total, 'pair')} are being reviewed. You can leave this page.` });
       onStarted(run);
     } catch (reason) { setStartError(errorMessage(reason, 'The review could not be started. Please try again.')); } finally { setStarting(false); credits.reload(); }
   }
 
-  const data = estimate.data;
+  const shown = estimate?.scope === fingerprint ? estimate : null;
+  const data = shown?.data;
   const grouping = plan.data?.group_by ?? data?.group_by ?? company?.listing_group_by ?? 'sender';
   const byPhone = grouping !== 'sender';
   const unit: [string, string] = byPhone ? ['sales contact', 'sales contacts'] : ['sender', 'senders'];
-  const canStart = (technical || !!credits.data?.remaining) && (!technical || !!keyId) && limitOk && !!data && data.pairs > 0 && !stale && !estimate.error && !estimate.loading && !(groupKeys && groupKeys.length === 0);
+  const noPeople = !!groupKeys && groupKeys.length === 0;
+  const formOk = limitOk && modelListed && !noPeople;
+  const canStart = (technical || !!credits.data?.remaining) && (!technical || !!keyId) && formOk && !estimating && !(data && data.pairs === 0);
 
   return (
     <Panel title={<span className="flex items-center gap-2"><Bot className="size-5 text-accent" aria-hidden="true" />New review</span>}
-      description="Jev reads each pair the matching rules found and says whether it is worth recommending. Nothing changes in your matches.">
+      description="Fill in the form, then start. The AI reads each pair the matching rules found, with your location table, distances and glossary, and says whether it is worth recommending. Nothing changes in your matches.">
       <div className="space-y-6 [&_.toggle-button]:min-w-0 [&_.toggle-button]:whitespace-normal [&_.toggle-button]:px-2 [&_.search-field__input]:min-w-0 [&_.search-field__input]:w-full">
-        {!technical && <section className="rounded-2xl border border-accent/20 bg-accent-soft/40 p-4" aria-label="AI Review credits">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h3 className="font-semibold">AI Review credits</h3>
-            <span className="text-xl font-semibold tabular-nums">{credits.data ? `${credits.data.remaining} / ${credits.data.total}` : '…'} <span className="text-sm font-normal">remaining</span></span>
-          </div>
-          <p className="mt-2 text-sm text-muted">1 manual review run = 1 credit, shared across your company. A run can review up to the selected “Most pairs” limit. No automatic reset.</p>
-          {credits.data?.remaining === 0 && <p className="mt-2 text-sm text-danger">No credits left. Contact your administrator.</p>}
-          <ErrorNotice message={credits.error} onRetry={credits.reload} />
-        </section>}
-        <PromptPicker value={customPrompt} onChange={setCustomPrompt} />
-        <FilterGroup label="Model">
-          <ModelPicker value={model} onChange={setModel} models={models} error={modelsError} loading={modelsLoading} onRefresh={reloadModels} />
-        </FilterGroup>
+        {!technical && <CreditsBox credits={credits.data} error={credits.error} onRetry={credits.reload} />}
+        {/* Company accounts always use the standard instructions: no prompt choice, like the model. */}
+        {technical && <PromptPicker value={customPrompt} onChange={setCustomPrompt} />}
+        {technical && <FilterGroup label="Model">
+          <ModelPicker value={model} onChange={setModel} models={models} error={modelsError} loading={modelsLoading} onReload={reloadModels} admin={technical} />
+        </FilterGroup>}
 
         {technical && <FilterGroup label="API key" hint={keys.length ? undefined : 'Add an OpenRouter key in Settings → AI keys first.'}>
           {keys.length ? (
@@ -164,7 +177,7 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
           ) : <Button variant="secondary" onPress={onOpenKeys}><KeyRound className="size-4" aria-hidden="true" />Add an API key</Button>}
         </FilterGroup>}
 
-        <FilterGroup label="Directions" hint={directions === 'both' ? 'Pairs from the listings’ side and from the buyers’ side. The same two messages are only sent to Jev once.' : undefined}>
+        <FilterGroup label="Directions" hint={directions === 'both' ? 'Pairs from the listings’ side and from the buyers’ side. The same two messages are only sent to the AI once.' : undefined}>
           <Segmented label="Directions" value={directions} onChange={(next) => { setDirections(next); setPicked(null); }} options={DIRECTION_OPTIONS} fullWidth />
         </FilterGroup>
 
@@ -177,27 +190,32 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
           </FilterGroup>
         </div>
 
-        <div className="grid gap-5 sm:grid-cols-[minmax(0,1fr)_auto]">
-          <FilterGroup label="Pairs to review">
+        <div className={cn('grid gap-5', technical && 'sm:grid-cols-[minmax(0,1fr)_auto]')}>
+          <FilterGroup label="Pairs to review" hint={technical ? undefined : `Up to ${USER_MAX_PAIRS} pairs per review: Hot first, then Warm, then Custom, newest messages first.`}>
             <StatusFilter value={statuses} options={STATUSES} label="Pairs to review"
               onChange={(next: MatchStatus[]) => { setStatuses(next.filter((s): s is Temperature => s !== 'unmatched')); setPicked(null); }} />
           </FilterGroup>
-          <TextField type="number" value={maxPairs} onChange={setMaxPairs} isInvalid={!limitOk} className="w-full sm:w-44">
+          {technical && <TextField type="number" value={maxPairs} onChange={setMaxPairs} isInvalid={!limitOk} className="w-full sm:w-44">
             <Label className="text-sm font-semibold">Most pairs</Label>
             <Input min={1} max={2000} inputMode="numeric" />
             {!limitOk && <p className="mt-1 text-caption text-danger">1 to 2,000.</p>}
-          </TextField>
+          </TextField>}
         </div>
 
         <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} loading={plan.loading} error={plan.error} onRetry={plan.reload} unit={unit} picked={picked} onPick={setPicked} />
 
-        <EstimateBox progress={stale ? 0 : progress} estimate={data} loading={estimate.loading || stale} error={estimate.error} onRetry={estimate.reload} empty={!!groupKeys && groupKeys.length === 0} unit={unit} technical={technical} />
+        {noPeople && <Notice status="warning">Select at least one {unit[0]}, or select all.</Notice>}
+        {estimating && <Progress label="Counting the pairs…" progress={progress} />}
+        {shown && !estimating && <EstimateBox estimate={data} error={shown.error} onRetry={() => void estimateCost()} unit={unit} />}
+        {starting && <Progress label={progress >= 95 ? 'Starting the review…' : 'Finding the pairs to review…'} progress={progress} />}
 
         <ErrorNotice message={startError} title="The review did not start" />
         <div className="flex flex-wrap items-center justify-end gap-3">
           {technical && !keyId && <p className="text-sm text-muted">An API key is needed to start.</p>}
-          <Button size="lg" isPending={starting} isDisabled={!canStart} onPress={start}><Play className="size-4" aria-hidden="true" />
-            {data && data.pairs ? `Start review · ${countLabel(data.pairs, 'pair')}${technical ? '' : ' · 1 credit'}` : 'Start review'}</Button>
+          {technical && <Button size="lg" variant="secondary" isPending={estimating} isDisabled={!formOk || starting} onPress={() => void estimateCost()}>
+            <Calculator className="size-4" aria-hidden="true" />Estimate cost</Button>}
+          <Button size="lg" isPending={starting} isDisabled={!canStart} onPress={() => void start()}><Play className="size-4" aria-hidden="true" />
+            {`Start AI Review${data && data.pairs ? ` · ${countLabel(data.pairs, 'pair')}` : ''}${technical ? '' : ' · 1 credit'}`}</Button>
         </div>
       </div>
     </Panel>
@@ -265,45 +283,66 @@ function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, pic
   );
 }
 
-function EstimateBox({ progress, estimate, loading, error, onRetry, empty, unit, technical }: {
-  progress: number; estimate?: JevEstimate; loading: boolean; error: string; onRetry: () => void; empty: boolean; unit: [string, string]; technical: boolean;
-}) {
-  const { usd } = useUsdPricing();
-  if (empty) return <Notice status="warning">Select at least one {unit[0]}, or select all.</Notice>;
-  if (loading) return (
-    <div className="space-y-2 rounded-2xl border border-accent/20 bg-accent/5 p-4 text-sm text-accent">
-      <div className="flex justify-between"><span>Counting the pairs…</span><strong>{progress}%</strong></div>
-      <progress aria-label="Counting the pairs" max={100} value={progress} className="block h-2 w-full accent-current" />
+type AiCredits = { total: number; remaining: number; used: number; max_pairs?: number; resets_at?: string | null };
+
+/** Company accounts: the month's credits. They refill to the full amount on the 1st and never carry over. */
+function CreditsBox({ credits, error, onRetry }: { credits?: AiCredits; error: string; onRetry: () => void }) {
+  const refill = credits?.resets_at ? dateOnly(credits.resets_at, true) : '';
+  return (
+    <section className="rounded-2xl border border-accent/20 bg-accent-soft/40 p-4" aria-label="AI Review credits">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-semibold">AI Review credits</h3>
+        <span className="text-xl font-semibold tabular-nums">{credits ? `${number(credits.remaining)} / ${number(credits.total)}` : '…'} <span className="text-sm font-normal">left this month</span></span>
+      </div>
+      <p className="mt-2 text-sm text-muted">
+        Your company gets {number(credits?.total ?? 100)} credits every month. 1 review = 1 credit, up to {number(credits?.max_pairs ?? USER_MAX_PAIRS)} pairs per review.
+        {' '}Credits refill to {number(credits?.total ?? 100)}{refill ? ` on ${refill}` : ' on the 1st of each month'}; unused credits do not carry over.
+      </p>
+      {credits?.remaining === 0 && <p className="mt-2 text-sm text-danger">No credits left this month. They refill{refill ? ` on ${refill}` : ' on the 1st of next month'}.</p>}
+      <ErrorNotice message={error} onRetry={onRetry} />
+    </section>
+  );
+}
+
+function Progress({ label, progress }: { label: string; progress: number }) {
+  return (
+    <div className="space-y-2 rounded-2xl border border-accent/20 bg-accent/5 p-4 text-sm text-accent" aria-live="polite">
+      <div className="flex justify-between"><span>{label}</span><strong>{progress}%</strong></div>
+      <progress aria-label={label} max={100} value={progress} className="block h-2 w-full accent-current" />
     </div>
   );
+}
+
+/** The super admin's cost estimate for the form as it is. */
+function EstimateBox({ estimate, error, onRetry, unit }: { estimate?: JevEstimate; error: string; onRetry: () => void; unit: [string, string] }) {
+  const { usd } = useUsdPricing();
   if (error) return <ErrorNotice message={error} onRetry={onRetry} title="The estimate could not be made" />;
   if (!estimate) return null;
   if (!estimate.pairs) {
-    return <EmptyState compact title="100% · No pairs to review" description="Widen the posting dates, choose more statuses or more people." />;
+    return <EmptyState compact title="No pairs to review" description={`Widen the posting dates, choose more statuses or more ${unit[1]}.`} />;
   }
   return (
-    <section aria-label="Estimate" aria-busy={loading} className={cn('space-y-3 rounded-2xl bg-surface-secondary p-4 transition-opacity', loading && 'opacity-60')}>
+    <section aria-label="Estimate" className="space-y-3 rounded-2xl bg-surface-secondary p-4">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="mr-1 text-body font-semibold text-foreground">100% · {countLabel(estimate.pairs, 'pair')} to review</span>
+        <span className="mr-1 text-body font-semibold text-foreground">{countLabel(estimate.pairs, 'pair')} to review</span>
         {STATUSES.map((status) => (estimate.by_status[status] ? <StatusBadge key={status} status={status} count={estimate.by_status[status]} size="sm" explain={false} /> : null))}
       </div>
-      {!technical ? <p className="text-sm text-muted">This manual run uses 1 credit. Previously reviewed pairs may reuse saved results.</p> : estimate.to_call === 0 ? (
-        <p className="text-sm text-muted">Every pair was already reviewed with this model and prompt. Jev’s earlier answers are reused at no cost.</p>
+      {estimate.to_call === 0 ? (
+        <p className="text-sm text-muted">Every pair was already reviewed with this model and prompt. The earlier answers are reused at no cost.</p>
       ) : (
         <p className="text-sm text-muted">
-          Jev reads <strong className="font-semibold text-foreground">{countLabel(estimate.to_call, 'pair')}</strong>
+          The AI reads <strong className="font-semibold text-foreground">{countLabel(estimate.to_call, 'pair')}</strong>
           {estimate.unique_inputs < estimate.pairs ? <> ({number(estimate.pairs - estimate.unique_inputs)} share their two messages with another pair and are answered once)</> : null}
           {estimate.cached ? <>; {countLabel(estimate.cached, 'answer')} from earlier reviews with this model {estimate.cached === 1 ? 'is' : 'are'} reused for free</> : null}.
           {' '}About <strong className="font-semibold text-foreground tabular-nums">{number(estimate.tokens_in + estimate.tokens_out)} tokens</strong>
           {estimate.price_varies
-            ? <> · <strong className="font-semibold text-foreground">price varies</strong> for this model; the real cost from OpenRouter shows while the review runs.</>
-            : <> · about <strong className="font-semibold text-foreground tabular-nums">{usd(estimate.cost)}</strong>.</>}
+            ? <> · <strong className="font-semibold text-foreground">price not known yet</strong> for this model; the real cost from OpenRouter shows while the review runs.</>
+            : <> · about <strong className="font-semibold text-foreground tabular-nums">{usd(estimate.cost, true)}</strong>.</>}
         </p>
       )}
       {estimate.capped && (
-        <p className="text-caption text-muted">Only the first {number(estimate.pairs)} of {countLabel(estimate.available, 'pair')}: Hot first, then Warm, then Custom, newest messages first. Raise “Most pairs” to review more.</p>
+        <p className="text-caption text-muted">Only the first {number(estimate.pairs)} of {estimate.available_approx ? 'about ' : ''}{countLabel(estimate.available, 'pair')}: Hot first, then Warm, then Custom, newest messages first. Raise “Most pairs” to review more.</p>
       )}
-      {estimate.scan_truncated && <p className="text-caption text-warning-soft-foreground">Very many pairs match: only the newest were counted. Narrow the posting dates for a complete review.</p>}
     </section>
   );
 }
