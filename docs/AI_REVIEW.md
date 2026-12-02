@@ -20,6 +20,48 @@ The first panel in Settings → Matching lets the platform administrator set ind
 
 Allowed presets: `today`, `today_yesterday`, `last_3_days`, `last_7_days`, `last_14_days`, `last_1_month`, `last_3_months`, `all`. Day ranges include today in WIB (3 days = today and the previous 2 days). Month ranges count back by calendar months, clamping to the last valid day. Actual dates are calculated when the page opens, so saved defaults do not become fixed historical dates. An unset value preserves each page's earlier defaults. Deploy API, worker and UI together; the schema adds a nullable JSONB column without changing existing company selections.
 
+## Forced matches fixed (2 December 2026, prompt `review-v5`)
+
+An owner check of two AI-Approved exports (80 approved pairs, 23 PDFs) found 19 pairs a careful agent would not send. The causes:
+- a buyer refusal read as silence ("ga mau daerah dalam komplek hunian" against a ruko in "Wisma Kedung Asem Indah");
+- another city offered as a "Need buyer approval" alternative (Kota Batu buyer, Surabaya or Sidoarjo listing; Pasar Kemis buyer, Sedati listing);
+- a use the listing cannot serve: a daily villa against a yearly lease, a luxury house for a "rumah jelek / hitung tanah" buyer, a house for an office;
+- prices written without a unit ("Harga Sewa : DM (575)") treated as unknown, so pairs far over the budget passed.
+
+The engine does not parse those DM prices either.
+
+The prompt now has:
+- **Point 2, use.** The listing must be able to serve the use the buyer states.
+- **Point 3, exclusions.** A refusal of anything (komplek / perumahan / cluster, tusuk sate, hook, gang …) is a reject when the listing's own words show it, including its name or address ("Perumahan …", "Wisma … Indah", "Griya …", "… Regency", "dalam cluster", "one gate"). Silence stays an issue.
+- **Point 4, another city.** A listing in another city or regency than the one the buyer named is a reject.
+- **Point 5, unit-less prices.** The unit is read from the listing around the price (sale or rent, type, LT/LB):
+  - sale: a small number is miliar, hundreds are juta;
+  - rent: juta per year;
+  - a small decimal for a big building or land is miliar per year.
+
+  The price is then compared with the budget. Only "DM" with no number is an unknown price.
+- **Point 6, approximate sizes.** "± 1000 m" is the size needed.
+- **Decisions.** A reason that admits a hard failure must end in "reject".
+
+The prompt grew from about 8.8k to 12.4k characters (roughly +1k input tokens per pair).
+
+Measured with Claude Sonnet standing in for the review model, on the 80 exported texts (no company knowledge), against an independent grader:
+- old prompt: agreement 69/80, caught 8 of the 16 pairs the grader rejects;
+- new prompt: agreement 77/80, caught 14 of 16; none of the 26 pairs the grader recommends became a reject.
+
+The two left are a buyer region with example areas (kept on purpose: "Need buyer approval") and a floor count the listing does not state (silence).
+
+**Measured on GLM 5.3 Flash** (production default), on the same 80 texts without company knowledge ($0.09 in all):
+- **old prompt:** caught 11 of the 16 pairs the grader rejects; rejected 2 of the 26 it recommends.
+- **first review-v5:** caught 13 of 16; rejected 1 of 26.
+
+GLM was not consistent with the first version: the same Wisma Kedung Asem ruko was rejected in one pair and passed in the other, and one pair was rejected with only positive reasons. Three lines were added:
+- a worked example of the komplek refusal;
+- "when the buyer names no area at all, any area fits";
+- "when no reason names a failed requirement, the decision is not reject".
+
+The final prompt, run twice on the 27 problem pairs, caught 16 and 14 of the 16. Some borderline "maybe" pairs (another cluster the buyer did not name) flip between runs; with COMPANY KNOWLEDGE in production the distance decides those. The other 53 pairs were not re-run with the final three lines, which only make a reject harder. Input grows from about 2,500 to 3,550 tokens per pair. The version bump means `review-v4` answers are not reused.
+
 ## AI Review preferences per sales number (2 December 2026, prompt `review-v4`)
 
 - **Where.** Settings → Sales watchlist, and the "Manage sales numbers" dialog on Sales stock: each number has an **Edit preference** button that opens a dialog (company admins only; members see the summary, for example "AI Review: Price +20% · LT −7,5%"). Five fields, in %: price above the budget, land area below / above, building area below / above. An empty field follows the company's Warm allowance (Settings → Matching). "Clear all (use company setting)" empties every field; Save then stores it. There is no "price below" field: AI Review treats a cheaper listing as fine anyway.

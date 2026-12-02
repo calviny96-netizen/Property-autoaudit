@@ -93,6 +93,19 @@ class KnowledgeTests(unittest.TestCase):
                      'TS = tusuk sate', 'BU = butuh uang', 'Do not guess an abbreviation'):
             self.assertIn(rule, prompt)
 
+    def test_review_v5_rules_against_forced_matches(self):
+        # Export check (2 December 2026): 19 of 80 approved pairs were forced. A refusal shown by the listing's own name,
+        # another city, a use the listing cannot serve and unit-less "DM (7,5)" prices must decide the pair.
+        prompt = ai_review.SYSTEM_PROMPT
+        for rule in ('3. Exclusions.', 'Wisma … Indah', 'is not silence', 'another city or regency than the one the buyer named is a reject',
+                     'the listing must be able to serve that use', 'villa harian', 'A price written without a unit',
+                     '"DM (7,5)" on land of thousands of m2 is Rp 7,5 M', '"DM (30)" is Rp 30 jt per year',
+                     'If one of your own reasons says such a requirement fails, the decision is "reject"',
+                     'Never claim the buyer named no location', 'Wisma Kedung Asem Indah, Rungkut" = reject',
+                     'When the buyer names no area at all, any area fits', 'when no reason names a failed requirement, the decision is not "reject"'):
+            self.assertIn(rule, prompt)
+        self.assertNotIn('a price shown as "DM" or "hubungi") is not a reason', prompt)
+
 
 class ToleranceTests(unittest.TestCase):
     """Prompt review-v4: the price and size reach come from the company setting or a watchlist sales preference."""
@@ -103,7 +116,7 @@ class ToleranceTests(unittest.TestCase):
         tolerance = item.for_pair('Cari rumah aang 2 M', 'Dijual rumah Royal City 2,3 M', [], {})['tolerances']
         self.assertEqual(tolerance, {'price_up_pct': 20.0, 'land_down_pct': 12.0, 'land_up_pct': 15.0, 'building_down_pct': 18.0,
                                      'building_up_pct': 18.0, 'hot_floor_pct': 80.0, 'source': 'company', 'phone': None})
-        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v4')
+        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v5')
 
     def test_buyer_sales_first_then_listing_sales_and_unset_fields_follow_the_company(self):
         item = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}, self.LISTING_SALES: {'price_up_pct': 10.0, 'land_down_pct': 5.0}})
