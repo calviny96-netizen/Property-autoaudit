@@ -99,6 +99,9 @@ CREATE INDEX IF NOT EXISTS raw_messages_import_idx ON xm.raw_messages(import_id)
 CREATE INDEX IF NOT EXISTS raw_messages_classification_idx ON xm.raw_messages(company_id, classification);
 CREATE INDEX IF NOT EXISTS raw_messages_hash_idx ON xm.raw_messages(company_id, message_hash);
 CREATE INDEX IF NOT EXISTS raw_messages_text_group_idx ON xm.raw_messages(company_id, md5(raw_text));
+-- Analysis-window checks ("is there data older than X?") and window filters by posting date.
+-- Production: create it first with CREATE INDEX CONCURRENTLY (see docs/PERF_PHASE0.md); this line is then a no-op.
+CREATE INDEX IF NOT EXISTS raw_messages_company_sent_idx ON xm.raw_messages(company_id, sent_at);
 
 CREATE TABLE IF NOT EXISTS xm.documents (
     id uuid PRIMARY KEY,

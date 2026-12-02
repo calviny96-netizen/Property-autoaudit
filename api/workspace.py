@@ -475,8 +475,8 @@ def workspace(direction: Literal['buyer','property']='buyer', search: str='', ph
         if any(not n.startswith('628') or not 10<=len(n)<=15 for n in numbers):
             raise HTTPException(400,'Invalid phone number. Separate several numbers with a comma or a new line.')
         # Read all contact numbers in a signature, including second/alternate numbers.
-        query += " AND (d.contact_phones && %s::text[] OR d.contact_phone = ANY(%s))"
-        params.extend([numbers,numbers])
+        query += " AND d.contact_phones && %s::text[]"
+        params.append(numbers)
     query += clause
     params.extend(date_params)
     query += f"""), ranked AS (

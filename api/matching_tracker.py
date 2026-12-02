@@ -21,7 +21,7 @@ def population(direction, phone='', include_archived=False):
         mode() WITHIN GROUP (ORDER BY nullif(d.contact_name,'')) AS contact_name
       FROM xm.tracked_sales t JOIN xm.documents d
         ON d.company_id=t.company_id AND (%s OR d.active) AND d.document_type=%s
-        AND (d.contact_phones @> ARRAY[t.phone] OR d.contact_phone=t.phone)
+        AND d.contact_phones @> ARRAY[t.phone]
       JOIN xm.entities e ON e.entity_id=d.entity_id AND e.company_id=t.company_id
       WHERE t.company_id=current_setting('xm.workspace_id') AND (%s OR e.status<>'deleted')
         AND (%s='' OR t.phone=%s)
@@ -47,7 +47,7 @@ def sales():
           coalesce(t.label,mode() WITHIN GROUP (ORDER BY nullif(d.contact_name,''))) AS label
           FROM xm.tracked_sales t LEFT JOIN xm.documents d
             ON d.company_id=t.company_id AND d.active
-            AND (d.contact_phones @> ARRAY[t.phone] OR d.contact_phone=t.phone)
+            AND d.contact_phones @> ARRAY[t.phone]
           WHERE t.company_id=current_setting('xm.workspace_id')
           GROUP BY t.phone,t.label ORDER BY label NULLS LAST,t.phone''').fetchall()
     return {'sales': rows}

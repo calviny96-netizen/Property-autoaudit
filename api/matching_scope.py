@@ -58,8 +58,8 @@ def document_scope_filter(conn):
     else:
         if not scope.phones:
             return ' AND false', []
-        clause = ' AND (d.contact_phones && %s::text[] OR d.contact_phone=ANY(%s))'
-        params = [list(scope.phones), list(scope.phones)]
+        clause = ' AND d.contact_phones && %s::text[]'
+        params = [list(scope.phones)]
     return clause, params
 
 

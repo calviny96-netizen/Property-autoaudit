@@ -2,6 +2,7 @@
 
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react';
 import { DATA_CHANGED_EVENT, readResponse, type DataChangedDetail } from '@/lib/api';
+import { trackRequest } from '@/lib/request-activity';
 
 const WorkspaceContext = createContext<string | undefined>(undefined);
 
@@ -24,7 +25,14 @@ export function useWorkspaceFetch() {
   return useCallback(async (path: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     if (userId) headers.set('X-XM-User-Id', userId);
-    const response = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' });
+    // The top progress bar counts this request while it runs (only when it follows an interaction).
+    const settle = trackRequest();
+    let response: Response;
+    try {
+      response = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' });
+    } finally {
+      settle();
+    }
     const method = (init?.method ?? 'GET').toUpperCase();
     if (response.ok && !READ_METHODS.has(method)) {
       window.dispatchEvent(new CustomEvent<DataChangedDetail>(DATA_CHANGED_EVENT, { detail: { path, method } }));

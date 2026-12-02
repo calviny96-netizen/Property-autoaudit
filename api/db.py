@@ -1,4 +1,5 @@
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
@@ -43,3 +44,22 @@ def ensure_schema() -> None:
         except psycopg.errors.LockNotAvailable:
             conn.rollback()
             print("Schema check skipped: tables are locked by a running job; it runs again on the next start.", flush=True)
+
+
+@contextmanager
+def startup_lock():
+    """Run the idempotent startup migrations of the API and the worker one process at a time.
+
+    Both run ensure_schema/migrate_v4 when they start; started together (a deploy restarts both)
+    they deadlocked on xm.documents and the API exited. The lock is a session lock on its own
+    connection, so a process that dies releases it.
+    """
+    conn = psycopg.connect(database_url(), autocommit=True)
+    try:
+        conn.execute("SELECT pg_advisory_lock(hashtextextended('xm.startup', 9042028))")
+        yield
+    finally:
+        try:
+            conn.execute("SELECT pg_advisory_unlock(hashtextextended('xm.startup', 9042028))")
+        finally:
+            conn.close()

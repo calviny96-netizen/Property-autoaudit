@@ -54,6 +54,8 @@ def tracked_phones(conn, company_id):
 
 def phone_counts(conn, company_id, phones):
     """Unique listings per phone and status (texts that are identical count once)."""
+    # The parser always stores contact_phone = contact_phones[0], so matching on contact_phones alone is
+    # equivalent, and lets the GIN index serve the lookup (an extra OR on contact_phone forced a full scan).
     counts = {phone: dict.fromkeys(STATUS_KEYS, 0) for phone in phones}
     if not phones:
         return counts
@@ -61,7 +63,7 @@ def phone_counts(conn, company_id, phones):
         '''SELECT p.phone, e.status, count(DISTINCT e.entity_id) AS n
            FROM unnest(%s::text[]) AS p(phone)
            JOIN xm.documents d ON d.company_id = %s AND d.document_type = 'property_listing' AND d.active
-                AND (d.contact_phones @> ARRAY[p.phone] OR d.contact_phone = p.phone)
+                AND d.contact_phones @> ARRAY[p.phone]
            JOIN xm.entities e ON e.entity_id = d.entity_id
            GROUP BY p.phone, e.status''', (phones, company_id)).fetchall():
         counts[row['phone']][row['status']] = row['n']
@@ -121,7 +123,7 @@ def _overview(conn, company_id):
                   max(r.sent_at) AS last_posted_at, mode() WITHIN GROUP (ORDER BY d.contact_name) AS contact_name
            FROM unnest(%s::text[]) AS p(phone)
            JOIN xm.documents d ON d.company_id = %s AND d.document_type = 'property_listing' AND d.active
-                AND (d.contact_phones @> ARRAY[p.phone] OR d.contact_phone = p.phone)
+                AND d.contact_phones @> ARRAY[p.phone]
            JOIN xm.entities e ON e.entity_id = d.entity_id JOIN xm.raw_messages r ON r.id = d.raw_message_id
            GROUP BY p.phone''', (week_ago, phones, company_id)).fetchall()} if phones else {}
     spark = {}
@@ -169,11 +171,11 @@ def sales_listings(phone: str, limit: int = 100, offset: int = 0):
           JOIN xm.raw_messages r ON r.id=d.raw_message_id
           WHERE d.company_id=current_setting('xm.workspace_id') AND d.active
             AND d.document_type='property_listing' AND e.status IN ('ready','on_hold','sold')
-            AND (d.contact_phones @> ARRAY[%s]::text[] OR d.contact_phone=%s)
+            AND d.contact_phones @> ARRAY[%s]::text[]
           ORDER BY e.entity_id,r.sent_at DESC NULLS LAST,d.id)
           SELECT *,count(*) OVER () AS total FROM inventory
           ORDER BY last_seen_at DESC NULLS LAST,entity_id LIMIT %s OFFSET %s''',
-          (phone, phone, limit + 1, max(0, offset))).fetchall()
+          (phone, limit + 1, max(0, offset))).fetchall()
     return {'rows': rows[:limit], 'has_more': len(rows) > limit,
             'total': rows[0]['total'] if rows else 0}
 
@@ -382,7 +384,7 @@ def export_rows(conn, company_id, phones):
                     coalesce(d.segment_text, r.raw_text) AS raw_text, r.sent_at, d.id
              FROM unnest(%s::text[]) WITH ORDINALITY AS p(phone, ord)
              JOIN xm.documents d ON d.company_id = %s AND d.document_type = 'property_listing' AND d.active
-                  AND (d.contact_phones @> ARRAY[p.phone] OR d.contact_phone = p.phone)
+                  AND d.contact_phones @> ARRAY[p.phone]
              JOIN xm.entities e ON e.entity_id = d.entity_id AND e.status <> 'deleted'
              JOIN xm.raw_messages r ON r.id = d.raw_message_id
              ORDER BY p.ord, {GROUP_KEY}, r.sent_at DESC NULLS LAST, d.id) listing

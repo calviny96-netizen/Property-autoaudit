@@ -1,7 +1,7 @@
 import os
 import time
 
-from db import connect, ensure_schema
+from db import connect, ensure_schema, startup_lock
 from tenant import workspace_scope
 from ingest import process_import
 from integration import process_next_export
@@ -88,9 +88,10 @@ def process_maintenance():
 
 
 if __name__ == "__main__":
-    ensure_schema()
     from entities import migrate_v4
-    migrate_v4()
+    with startup_lock():
+        ensure_schema()
+        migrate_v4()
     with connect() as conn:
         # A restart mid-job: maintenance jobs start over; imports resume (ingest skips the messages it already stored).
         conn.execute("UPDATE xm.maintenance_jobs SET status='queued' WHERE status='processing'")
