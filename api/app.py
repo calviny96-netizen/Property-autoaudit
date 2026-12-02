@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from db import connect, ensure_schema
+from db import connect, ensure_schema, startup_lock
 from tenant import workspace_id, workspace_scope
 from embedding import embed
 from matcher import recompute_matches
@@ -69,9 +69,10 @@ class BuyerBatchRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    ensure_schema()
-    seed_admin()
-    migrate_v4()
+    with startup_lock():
+        ensure_schema()
+        seed_admin()
+        migrate_v4()
     try:
         ensure_collection()
     except Exception as exc:

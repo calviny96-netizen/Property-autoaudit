@@ -208,8 +208,8 @@ def _eligible(direction, search, phones, statuses, clause, date_params, stock_st
         numbers = [normalize_phone(v) for v in re.split(r'[,;\n]+', phones) if v.strip()]
         if any(not n.startswith('628') or not 10 <= len(n) <= 15 for n in numbers):
             raise HTTPException(400, 'Invalid phone number. Separate several numbers with a comma or a new line.')
-        sql += ' AND (d.contact_phones && %s::text[] OR d.contact_phone=ANY(%s))'
-        params += [numbers, numbers]
+        sql += ' AND d.contact_phones && %s::text[]'
+        params.append(numbers)
     if group_by in GROUP_KEYS and group_key is not None:
         sql += f' AND {key_sql}=%s'
         params.append(group_key)

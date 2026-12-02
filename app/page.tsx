@@ -9,6 +9,7 @@ import { InactiveScreen, PendingScreen, SetPasswordScreen } from '@/components/a
 import { Notice, SkeletonList } from '@/components/app/primitives';
 import { LockedScreen } from '@/components/app/locked-screen';
 import { LoginScreen } from '@/components/app/login-screen';
+import { TopProgressBar } from '@/components/app/top-progress-bar';
 import { ROUTES, useRoute } from '@/lib/router';
 import { CompanyProvider, ManageProvider, SessionProvider, useAuth, useCompany, useManage, useSession } from '@/lib/session';
 import type { Permissions } from '@/lib/types';
@@ -160,5 +161,5 @@ export default function Home() {
       </SessionProvider>
     );
   }
-  return <>{screen}<Toast.Provider placement="bottom end" /></>;
+  return <>{user ? <TopProgressBar /> : null}{screen}<Toast.Provider placement="bottom end" /></>;
 }
