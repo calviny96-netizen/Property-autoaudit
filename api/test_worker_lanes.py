@@ -16,7 +16,7 @@ TEST_DB = os.getenv('XM_TEST_DATABASE_URL')
 class LaneLoopTests(unittest.TestCase):
     """The job loop with fake work: no database, no sleeping."""
 
-    def run_loop(self, loop, maintenance, imports, exports, clock):
+    def run_loop(self, loop, maintenance, imports, exports, clock, env=None):
         """Run `loop` until its first idle sleep with nothing left; return the order of everything it did."""
         events = []
         stop = threading.Event()
@@ -46,7 +46,7 @@ class LaneLoopTests(unittest.TestCase):
              patch('property_mcp.cleanup_mcp_files', lambda: events.append('cleanup')), \
              patch.object(worker.time, 'sleep', sleep), \
              patch.object(worker.time, 'monotonic', lambda: clock.popleft() if len(clock) > 1 else clock[0]), \
-             patch.dict(os.environ, {'WORKER_POLL_SECONDS': '2'}):
+             patch.dict(os.environ, {'WORKER_POLL_SECONDS': '2', **(env or {})}):
             loop(stop)
         return events
 
@@ -96,6 +96,68 @@ class LaneLoopTests(unittest.TestCase):
         self.assertNotIn('export', events)
         self.assertNotIn('cleanup', events)
         self.assertEqual(events, ['maintenance', 'claim', ('import', 'a'), 'maintenance', 'claim', ('sleep', 2.0)])
+
+    def test_sweep_runs_on_lane_zero_only_when_enabled(self):
+        sweeps = []
+        with patch.object(worker, 'requeue_orphans', lambda quiet=False: sweeps.append(quiet) or 0):
+            self.run_loop(lambda stop: worker.run_lane(0, stop), [False] * 4, [], [], [0, 5, 5, 5, 11, 11, 11, 12, 12, 30, 30, 30],
+                          {'XM_REQUEUE_SWEEP_SECONDS': '10'})
+            self.assertEqual(sweeps, [True, True])  # at 11 and at 30; a sweep never prints the leased companies
+            sweeps.clear()
+            self.run_loop(lambda stop: worker.run_lane(0, stop), [False] * 4, [], [], [0, 500, 1000], {'XM_REQUEUE_SWEEP_SECONDS': '0'})
+            self.run_loop(lambda stop: worker.run_lane(1, stop), [False] * 4, [], [], [0, 500, 1000], {'XM_REQUEUE_SWEEP_SECONDS': '10'})
+            self.assertEqual(sweeps, [])
+
+    def test_sweep_default_depends_on_lanes(self):
+        for lanes, sweep, expected in (('1', None, 0.0), (None, None, 0.0), ('2', None, 300.0), ('2', '0', 0.0), ('1', '60', 60.0),
+                                       ('1', 'x', 0.0), ('1', '-5', 0.0)):
+            with self.subTest(lanes=lanes, sweep=sweep):
+                with patch.dict(os.environ):
+                    for key, value in (('XM_WORKER_LANES', lanes), ('XM_REQUEUE_SWEEP_SECONDS', sweep)):
+                        os.environ.pop(key, None)
+                        if value is not None:
+                            os.environ[key] = value
+                    self.assertEqual(worker.sweep_seconds(), expected)
+
+    def test_extra_lane_sweeps_after_a_crash_and_keeps_going(self):
+        stop, calls, sweeps = threading.Event(), [], []
+
+        def run_lane(lane, stop_event):
+            calls.append(lane)
+            if len(calls) == 1:
+                raise RuntimeError('boom')
+            stop_event.set()
+
+        with patch.object(worker, 'run_lane', run_lane), patch.object(worker, 'sweep_orphans', lambda: sweeps.append(1)), \
+                patch.object(worker.time, 'sleep', lambda seconds: None), patch('builtins.print'):
+            worker._extra_lane(1, stop)
+        self.assertEqual((calls, sweeps), ([1, 1], [1]))
+
+    def test_main_starts_requeue_review_thread_extra_lanes_then_lane_zero(self):
+        events, lanes, lock = [], set(), threading.Lock()
+        import contextlib
+
+        def run_lane(lane, stop):
+            with lock:
+                lanes.add((lane, threading.current_thread() is threading.main_thread()))
+            if lane == 0:
+                events.append('lane0')
+                time.sleep(0.2)  # the other lanes have started by now
+                stop.set()
+            else:
+                stop.wait(5)
+
+        with patch.object(worker, 'startup_lock', contextlib.nullcontext), \
+                patch.object(worker, 'ensure_schema', lambda: events.append('schema')), \
+                patch('entities.migrate_v4', lambda: events.append('migrate')), \
+                patch.object(worker, 'requeue_orphans', lambda quiet=False: events.append('requeue')), \
+                patch('ai_review.review_loop', lambda: events.append('review')), \
+                patch.object(worker, 'run_lane', run_lane), patch.dict(os.environ, {'XM_WORKER_LANES': '3'}):
+            worker.main()
+        self.assertEqual(events[:3], ['schema', 'migrate', 'requeue'])
+        self.assertLess(events.index('requeue'), events.index('lane0'))
+        self.assertIn('review', events)  # one review thread per process
+        self.assertEqual(lanes, {(0, True), (1, False), (2, False)})  # lane 0 is the main thread
 
     def test_lane_count_reads_the_flag(self):
         for value, expected in ((None, 1), ('1', 1), ('2', 2), ('0', 1), ('-3', 1), ('abc', 1), ('', 1), ('99', worker.MAX_LANES)):
@@ -304,6 +366,82 @@ class LeaseDatabaseTests(unittest.TestCase):
         self.assertEqual((self.status('imports', live_import), self.status('maintenance_jobs', live_job)), ('queued', 'queued'))
         self.assertFalse(self.leased(live))  # requeue gave its lease back
 
+    def test_sweep_requeues_dead_jobs_quietly_and_counts_them(self):
+        live, dead = self.company('live'), self.company('dead')
+        live_job, dead_job = self.add_import(live, 1, 'processing'), self.add_import(dead, 1, 'processing')
+        dead_maintenance = self.add_maintenance(dead, 2, 'processing')
+        lease = worker.try_lease(live)
+        try:
+            with patch('builtins.print') as printed:
+                requeued = worker.requeue_orphans(quiet=True)
+            printed.assert_not_called()
+        finally:
+            lease.release()
+        self.assertGreaterEqual(requeued, 2)
+        self.assertEqual((self.status('imports', live_job), self.status('imports', dead_job),
+                          self.status('maintenance_jobs', dead_maintenance)), ('processing', 'queued', 'queued'))
+
+    def wait_for(self, condition, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def kill(self, lease):
+        self.admin.execute('SELECT pg_terminate_backend(%s)', (lease.conn.info.backend_pid,))
+
+    def test_heartbeat_takes_the_lock_again_after_the_connection_dies(self):
+        a = self.company('a')
+        lease = worker.try_lease(a)
+        lease.release()
+        lease = worker.Lease(worker._lease_connection(), a, heartbeat=0.1)
+        self.assertTrue(worker._try_lock(lease.conn, a))
+        old = lease.conn
+        try:
+            self.kill(lease)
+            self.assertTrue(self.wait_for(lambda: lease.conn is not old and self.leased(a)))
+            self.assertFalse(lease.lost)
+        finally:
+            lease.release()
+        self.assertFalse(self.leased(a))
+
+    def test_heartbeat_reports_a_lease_lost_to_another_worker(self):
+        a = self.company('a')
+        lease = worker.Lease(worker._lease_connection(), a, heartbeat=0.4)
+        self.assertTrue(worker._try_lock(lease.conn, a))
+        other = None
+        try:
+            with patch('builtins.print') as printed:
+                self.kill(lease)
+                other = worker.try_lease(a)  # the other worker gets there before the next beat
+                self.assertIsNotNone(other)
+                self.assertTrue(self.wait_for(lambda: lease.lost))
+                other.release()
+                self.assertTrue(self.wait_for(lambda: not lease.lost))
+            messages = ' '.join(str(call.args[0]) for call in printed.call_args_list)
+            self.assertIn('Lease lost for ' + a, messages)
+            self.assertIn('held again', messages)
+            self.assertTrue(self.leased(a))
+        finally:
+            if other:
+                other.release()
+            lease.release()
+        self.assertFalse(self.leased(a))
+
+    def test_release_is_prompt_and_stops_the_heartbeat(self):
+        a = self.company('a')
+        before = threading.active_count()
+        lease = worker.Lease(worker._lease_connection(), a, heartbeat=60)
+        worker._try_lock(lease.conn, a)
+        started = time.monotonic()
+        lease.release()
+        lease.release()
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(self.wait_for(lambda: threading.active_count() <= before))
+        self.assertFalse(self.leased(a))
+
     def test_two_lanes_run_two_companies_at_once_and_never_one_company_twice(self):
         companies = [self.company('a'), self.company('b')]
         jobs = {c: [self.add_import(c, i * 2 + n) for n in range(2)] for i, c in enumerate(companies)}
@@ -314,6 +452,8 @@ class LeaseDatabaseTests(unittest.TestCase):
         stop = threading.Event()
 
         def process(job_id):
+            if job_id not in owner:  # a queued import another test left in the database
+                return
             company = owner[job_id]
             with guard:
                 if company in active:
