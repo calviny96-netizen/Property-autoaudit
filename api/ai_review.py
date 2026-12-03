@@ -34,7 +34,7 @@ from company import MatchingFilterDefaults, company_row
 from db import connect
 from parser import clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
-from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, row_phones, strict_mode, tolerance_values
+from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, prompt_choice, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
 
 router = APIRouter(prefix='/ai')
@@ -54,7 +54,10 @@ router = APIRouter(prefix='/ai')
 # sales first, as for the tolerances); they are part of the cache key. The sales number's custom prompt follows the run's
 # additional instructions. For every pair, point 6 now caps sizes when the buyer states no maximum: the largest size the
 # buyer named plus the "above" tolerance (owner decision 3 December 2026: "LT 1000" must never get LT 12.000).
+# XM_AI_REVIEW_PROMPT=review-v5 on the API and worker switches back to the review-v5 prompt without a deploy (restart
+# them); review-v6 is the default. See prompt_choice in review_context.
 PROMPT_VERSION = 'review-v6'
+LEGACY_PROMPT_VERSION = 'review-v5'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
 EXTERNAL_MODEL_LABEL = 'External AI Review'
@@ -256,7 +259,7 @@ def is_decision_model(model):
 
 
 def prompt_version_for(model):
-    return DECISION_PROMPT_VERSION if is_decision_model(model) else PROMPT_VERSION
+    return DECISION_PROMPT_VERSION if is_decision_model(model) else active_prompt_version()
 
 
 def model_label(model):
@@ -370,6 +373,23 @@ Answer with ONE JSON object and nothing else:
 - issues: short Indonesian notes on what an agent should double-check (may be empty).
 Never invent facts that are not in the texts."""
 
+# The review-v5 text, kept for the XM_AI_REVIEW_PROMPT=review-v5 rollback (a test pins its hash).
+_V6_SIZE_CAP = """Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2")."""
+_V5_SIZE = """A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies."""
+SYSTEM_PROMPT_V5 = SYSTEM_PROMPT.replace(_V6_SIZE_CAP, _V5_SIZE).replace(
+    "a size below the buyer's minimum by more than the size tolerance or above the size cap,",
+    "a size below the buyer's minimum by more than the size tolerance,")
+
+
+def active_prompt_version():
+    return LEGACY_PROMPT_VERSION if prompt_choice() == LEGACY_PROMPT_VERSION else PROMPT_VERSION
+
+
+def system_prompt():
+    """The standard system prompt in use (review-v6, or review-v5 after the rollback switch)."""
+    return SYSTEM_PROMPT_V5 if prompt_choice() == LEGACY_PROMPT_VERSION else SYSTEM_PROMPT
+
+
 # Prompt review-v6: appended to SYSTEM_PROMPT only for a pair whose chosen sales has strict mode on (strict_rules); the
 # COMPANY KNOWLEDGE block then carries the matching "Strict location: yes" / "Strict size: yes" lines.
 STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below come on top of COMPANY KNOWLEDGE (company settings and tolerances, places, distances, company radius and glossary): keep using all of it. They apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
@@ -449,7 +469,7 @@ def system_text(item):
     """The system prompt of one pair: the run's system prompt, the pair's sales strict mode (review-v6), the run's
     additional instructions, then the custom prompt of the pair's sales number."""
     knowledge = (item.get('hints') or {}).get('knowledge')
-    system = item.get('system_prompt', SYSTEM_PROMPT)
+    system = item.get('system_prompt', system_prompt())
     if rules := strict_rules(knowledge):
         system += '\n\n' + rules
     if item.get('custom_prompt'):
@@ -754,8 +774,8 @@ def list_prompts(request: Request):
         rows = conn.execute('''SELECT id,name,content,owner_id,updated_at FROM xm.ai_prompts
           WHERE company_id=current_setting('xm.workspace_id') AND (owner_id IS NULL OR owner_id=%s)
           ORDER BY lower(name),id''', (user['id'],)).fetchall()
-    return {'prompts': rows, 'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
-            'prompt_version': PROMPT_VERSION, 'decision_prompt_version': DECISION_PROMPT_VERSION}
+    return {'prompts': rows, 'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,
+            'prompt_version': active_prompt_version(), 'decision_prompt_version': DECISION_PROMPT_VERSION}
 
 
 def check_prompt_write(user, visibility):
@@ -929,7 +949,7 @@ def review_item(candidate, group_by, position, model, knowledge=None):
             'group_key': key, 'group_title': workspace_cache.group_title(group_by, key, group['contact_name']),
             'engine_status': candidate['status'], 'engine_score': float(target.get('score') or 0),
             'engine_explanation': list(target.get('explanation') or []), 'buyer_text': buyer_text, 'listing_text': listing_text,
-            'hints': hints, 'model': model, 'prompt_version': PROMPT_VERSION,
+            'hints': hints, 'model': model, 'prompt_version': active_prompt_version(),
             'input_hash': input_hash(buyer_text, listing_text, tolerance_values(hints.get('knowledge')))}
 
 
@@ -1010,6 +1030,8 @@ def sales_batches(conn, items):
     """[(sales, items)]: the pairs without a sales preference first (sales None), then one batch per watchlist number
     with an AI Review preference (tolerances, strict mode or custom prompt), because that sales number has its own prompt
     and requirements. A company without sales preferences gets one batch [(None, items)], exactly as before."""
+    if prompt_choice() == LEGACY_PROMPT_VERSION:  # rollback: one batch, as before review-v6
+        return [(None, items)] if items else []
     default, by_phone = [], {}
     for item in items:
         phone = pair_sales_phone(item)
@@ -1143,7 +1165,7 @@ def create_steps(conn, scope, request):
         raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
     payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
                'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
-               'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
+               'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,
                'credits_charged': 1 if charged else 0}
     # Pairs of a sales number with an AI Review preference get their own run (its own prompt and requirements); the
     # runs of one start share one credit, charged on the first. Without sales preferences: one run, as before.
@@ -1601,7 +1623,7 @@ def process_run_chunk(run_id, chunk=CHUNK):
             return
         for item in items:
             item['custom_prompt'] = (run['payload'] or {}).get('custom_prompt', '')
-            item['system_prompt'] = (run['payload'] or {}).get('system_prompt', SYSTEM_PROMPT)
+            item['system_prompt'] = (run['payload'] or {}).get('system_prompt', system_prompt())
             item['decision_questions'] = (run['payload'] or {}).get('decision_questions', DECISION_QUESTIONS)
         unique = list({item['input_hash']: item for item in reversed(items)}.values())[::-1]
         # Earlier answers for the same texts, model and prompt version are reused without calling the API.

@@ -1,6 +1,9 @@
 """COMPANY KNOWLEDGE of an AI Review pair: location table, distances, radius, glossary and tolerances (no database, no LLM)."""
+import hashlib
+import os
 import re
 import unittest
+from unittest.mock import MagicMock, patch
 
 import ai_review
 from location_index import LocationIndex, parse_table
@@ -242,6 +245,35 @@ class StrictModeTests(unittest.TestCase):
         long_prompt = 'x' * 4000
         custom = knowledge(preferences={self.BUYER_SALES: {'review_instructions': long_prompt}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
         self.assertTrue(ai_review.system_text(self.item(custom)).endswith(long_prompt))
+
+
+class PromptRollbackTests(unittest.TestCase):
+    """XM_AI_REVIEW_PROMPT=review-v5 switches back to the review-v5 prompt without a deploy."""
+    SALES = '628165445606'
+    BUYER, LISTING = 'Cari tanah Sidoarjo LT 1000', 'Dijual tanah Kota Batu LT 12.000'
+    V5_PROMPT_SHA = '2f67b9522f430cf1aed14c6e0d5da477997de9b17d9411398c114a9198702b55'  # review-v5 SYSTEM_PROMPT on main
+
+    def test_default_is_review_v6(self):
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
+            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v6', ai_review.SYSTEM_PROMPT))
+            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v6')
+
+    def test_review_v5_switch(self):
+        prefs = {self.SALES: {'price_up_pct': 20.0, 'strict_location': True, 'strict_size': True, 'review_instructions': 'Exact only'}}
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            self.assertEqual(hashlib.sha256(ai_review.system_prompt().encode()).hexdigest(), self.V5_PROMPT_SHA)
+            self.assertEqual(ai_review.active_prompt_version(), 'review-v5')
+            facts = knowledge(preferences=prefs).for_pair(self.BUYER, self.LISTING, [], {}, [self.SALES], [])
+            text = knowledge_text(facts)
+            self.assertNotIn('Strict', text)
+            self.assertNotIn('when there is no maximum', text)
+            self.assertIn("Tolerances (preference of the buyer's sales): price up to 20 %", text)
+            item = {'direction': 'buyer', 'buyer_text': self.BUYER, 'listing_text': self.LISTING, 'custom_prompt': '',
+                    'hints': {'buyer': {}, 'listing': {}, 'explanation': [], 'knowledge': facts}}
+            self.assertEqual(ai_review.system_text(item), ai_review.SYSTEM_PROMPT_V5)
+            # Same cache key as review-v5 had for these tolerances.
+            self.assertEqual(set(tolerance_values(facts)), {'price_up_pct', 'land_down_pct', 'land_up_pct', 'building_down_pct', 'building_up_pct', 'hot_floor_pct'})
+            self.assertEqual(ai_review.sales_batches(MagicMock(), [item]), [(None, [item])])  # no split per sales
 
 
 if __name__ == '__main__':

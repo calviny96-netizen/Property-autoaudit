@@ -12,6 +12,7 @@ Prompt review-v6 adds the strict mode of a watchlist sales number (strict locati
 off by default; a pair whose chosen sales has none of it keeps the review-v5 cache key and no strict lines. For every pair
 the Tolerances line now says the "above" tolerance also caps sizes when the buyer states no maximum.
 """
+import os
 import re
 
 from location_index import key, load_index
@@ -38,6 +39,13 @@ PREFERENCE_FIELDS = ('price_up_pct', 'land_down_pct', 'land_up_pct', 'building_d
 STRICT_FIELDS = ('strict_location', 'strict_size')
 INSTRUCTIONS_FIELD = 'review_instructions'
 MAX_INSTRUCTIONS = 4000
+def prompt_choice():
+    """The AI Review prompt in use: 'review-v6' (default), or 'review-v5' when XM_AI_REVIEW_PROMPT=review-v5 is set on the
+    API and worker (a rollback without a deploy; restart them to apply). review-v5 means: no size cap without a maximum,
+    no sales strict mode or custom prompt and no split per sales, exactly as before review-v6."""
+    return 'review-v5' if os.getenv('XM_AI_REVIEW_PROMPT', '').strip().lower() == 'review-v5' else 'review-v6'
+
+
 _NEAR_AREA = re.compile(r'^Listing area (?P<area>.+?) is near (?P<source>.+?); exact cluster not confirmed')
 
 
@@ -206,11 +214,15 @@ class Knowledge:
                 relation, kind = (f'neighbouring clusters {distance:g} km apart in the location table '
                                   f'(company radius {self.radius:g} km)'), 'nearby' if distance <= self.radius else 'far'
         strict = list(buyer_hints.get('strict_locations') or [])
+        tolerance = self.tolerance_for(buyer_phones, listing_phones)
+        legacy = prompt_choice() == 'review-v5'
+        if legacy:  # rollback: the review-v5 knowledge, prompt and cache key
+            tolerance = {field: value for field, value in tolerance.items() if field not in (*STRICT_FIELDS, INSTRUCTIONS_FIELD)}
         return {'buyer_places': self.places(buyer_text), 'listing_places': self.places(listing_text, listing=True),
                 'relation': relation, 'relation_kind': kind, 'distance_km': distance, 'radius_km': self.radius,
                 'buyer_strict': bool(buyer_hints.get('location_strict') or strict), 'strict_places': strict,
                 'exclusions': list(buyer_hints.get('exclusions') or []), 'glossary': self.terms(buyer_text, listing_text),
-                'tolerances': self.tolerance_for(buyer_phones, listing_phones)}
+                'tolerances': tolerance, **({} if legacy else {'size_cap': True})}
 
 
 def tolerance_values(knowledge):
@@ -231,13 +243,15 @@ _TOLERANCE_SOURCE = {'company': 'company setting', 'buyer_sales': "preference of
                      'listing_sales': "preference of the listing's sales"}
 
 
-def tolerance_text(tolerance):
+def tolerance_text(tolerance, size_cap=False):
     """'Tolerances (company setting): price up to 15 % above the budget ceiling (Hot from 80 % of the budget); …'"""
     pct = lambda value: f'{float(value):g} %'
+    # review-v6 (``size_cap`` in the knowledge): the "above" tolerance also caps a size the buyer gave without a maximum.
+    beyond = ', or above the stated size when there is no maximum' if size_cap else ''
     return (f"Tolerances ({_TOLERANCE_SOURCE.get(tolerance.get('source'), 'company setting')}): "
             f"price up to {pct(tolerance['price_up_pct'])} above the budget ceiling (Hot from {pct(tolerance['hot_floor_pct'])} of the budget); "
-            f"land area down to {pct(tolerance['land_down_pct'])} below a stated minimum and up to {pct(tolerance['land_up_pct'])} above a stated maximum, or above the stated size when there is no maximum; "
-            f"building area down to {pct(tolerance['building_down_pct'])} below a stated minimum and up to {pct(tolerance['building_up_pct'])} above a stated maximum, or above the stated size when there is no maximum")
+            f"land area down to {pct(tolerance['land_down_pct'])} below a stated minimum and up to {pct(tolerance['land_up_pct'])} above a stated maximum{beyond}; "
+            f"building area down to {pct(tolerance['building_down_pct'])} below a stated minimum and up to {pct(tolerance['building_up_pct'])} above a stated maximum{beyond}")
 
 
 def knowledge_text(knowledge):
@@ -251,7 +265,7 @@ def knowledge_text(knowledge):
              'Buyer insists on the location: ' + ('yes' + (f" ({', '.join(knowledge['strict_places'])})" if knowledge['strict_places'] else '')
                                                   if knowledge['buyer_strict'] else 'no')]
     if knowledge.get('tolerances'):
-        lines.append(tolerance_text(knowledge['tolerances']))
+        lines.append(tolerance_text(knowledge['tolerances'], knowledge.get('size_cap', False)))
         strict = strict_mode(knowledge)
         source = _TOLERANCE_SOURCE.get(knowledge['tolerances'].get('source'), 'company setting')
         if strict.get('strict_location'):

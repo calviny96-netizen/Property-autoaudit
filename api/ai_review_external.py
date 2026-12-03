@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ai_review import (EXTERNAL_MODEL, EXTERNAL_MODEL_LABEL, SYSTEM_PROMPT, batch_label, input_hash, parsed_hints, prompt_text,
+from ai_review import (EXTERNAL_MODEL, EXTERNAL_MODEL_LABEL, batch_label, input_hash, parsed_hints, prompt_text, system_prompt,
                        sales_batches)
 from auth import current_user
 from company import company_row
@@ -214,7 +214,7 @@ def _batch_response(conn, row):
                      WHERE company_id=current_setting('xm.workspace_id') AND batch_group=%s ORDER BY created_at,sales IS NOT NULL,id""",
                      (row['batch_group'],)).fetchall()]
     return ExternalBatch(batch_id=row['id'], created_at=row['created_at'], candidates=row['candidates'],
-                         prompt_version=row['prompt_version'], system_prompt=SYSTEM_PROMPT,
+                         prompt_version=row['prompt_version'], system_prompt=system_prompt(),
                          label=batch_label(row['sales']) if row.get('batch_group') else None, sales=row['sales'], batches=batches)
 
 
