@@ -576,6 +576,22 @@ class RunTests(JevCase):
                           dict(windows, model=DEEPSEEK, ignore_reviewed=True, custom_prompt='Be strict about the area.'))
         self.assertEqual((fresh['pairs'], fresh['to_call']), (first['total'], fresh['unique_inputs']))
 
+    def test_review_people_lists_the_watchlist_at_once(self):
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        self.call(self.admin, '/company/settings', 'PUT', {'listing_group_by': 'sender'}, owner=self.user)
+        self.assertEqual(self.call(self.boss, '/ai/review-people'), {'group_by': 'sender', 'groups': None})
+        self.call(self.admin, '/company/settings', 'PUT', {'listing_group_by': 'sales'}, owner=self.user)
+        people = self.call(self.boss, '/ai/review-people')
+        self.assertEqual(people['group_by'], 'sales')
+        self.assertEqual([(g['key'], g['phone']) for g in people['groups']], [(SALES_A, SALES_A)])
+        self.assertIn(SALES_A[-4:], people['groups'][0]['title'].replace(' ', '').replace('-', ''))
+        # The keys are the ones the export plan groups by, so ticking them picks the same people.
+        self.seed()
+        plan = self.call(self.boss, '/export/all/plan', 'POST', {'direction': 'buyer', 'combined': True, 'statuses': 'hot,warm,custom',
+                                                                  'buyer_date_from': '', 'listing_date_from': ''})
+        self.assertTrue(plan['groups'])
+        self.assertTrue({g['key'] for g in plan['groups']} <= {g['key'] for g in people['groups']}, plan['groups'])
+
     def test_cancel_stops_before_the_next_chunk(self):
         self.seed()
         self.add_key()

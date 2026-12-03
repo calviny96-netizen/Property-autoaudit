@@ -899,6 +899,22 @@ def review_item(candidate, group_by, position, model, knowledge=None):
             'input_hash': input_hash(buyer_text, listing_text, tolerance_values(hints.get('knowledge')))}
 
 
+@router.get('/review-people')
+def review_people():
+    """The "Only some sales contacts" list at once, before its pair counts arrive from the export plan (which can take a
+    minute on a big company). Sales watchlist grouping: every watchlist number, the keys the plan groups by. Other
+    groupings: ``groups`` is null and the list comes from the plan only."""
+    with connect() as conn:
+        group_by = company_row(conn)['listing_group_by'] or 'sender'
+        if group_by != 'sales':
+            return {'group_by': group_by, 'groups': None}
+        rows = conn.execute("""SELECT phone,label FROM xm.tracked_sales WHERE company_id=current_setting('xm.workspace_id')
+          ORDER BY label NULLS LAST,phone""").fetchall()
+    return {'group_by': group_by, 'groups': [{'key': row['phone'], 'phone': row['phone'],
+                                              'title': workspace_cache.group_title(group_by, row['phone'], row['label'])}
+                                             for row in rows]}
+
+
 def plan_run(conn, scope):
     """(items to review, estimate, model info) for ``scope``."""
     return finish(plan_steps(conn, scope))
