@@ -115,6 +115,19 @@ def engine_location(explanation, radius):
     return None, None, None
 
 
+def prompt_glossary(entries):
+    """{term: entry} of the glossary entries worth showing the AI. Canonical values read "meaning -- description"; an
+    entry that only repeats the word adds nothing, unless it is a place inside a parent area
+    ("kapas krampung (location, inside surabaya timur)")."""
+    out = {}
+    for entry in entries:
+        term = key(entry['term'] or '')
+        repeats = key((entry['canonical'] or '').split(' -- ')[0]) == term
+        if term and term not in PROMPT_TERMS and (not repeats or (entry.get('kind') == 'location' and entry.get('parent'))):
+            out[term] = entry
+    return out
+
+
 class Knowledge:
     """The company's location table, radius and glossary, loaded once for many pairs."""
 
@@ -126,12 +139,7 @@ class Knowledge:
         self.company_tolerances = company_tolerances(settings)
         self.hot_floor = hot_price_floor(settings)
         self.preferences = sales_preferences(conn, company, strict=prompt_choice() != 'review-v5')
-        self.glossary = {}
-        for entry in glossary_entries(conn):
-            term = key(entry['term'] or '')
-            # Canonical values read "meaning -- description"; an entry that only repeats the word adds nothing.
-            if term and term not in PROMPT_TERMS and key((entry['canonical'] or '').split(' -- ')[0]) != term:
-                self.glossary[term] = entry
+        self.glossary = prompt_glossary(glossary_entries(conn))
         names = sorted(self.glossary, key=len, reverse=True)
         self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(t) for t in names) + r')(?!\w)') if names else None
 

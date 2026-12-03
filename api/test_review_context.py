@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import ai_review
 from location_index import LocationIndex, parse_table
-from review_context import (Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
+from review_context import (Knowledge, company_tolerances, prompt_glossary, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
                             tolerance_values)
 from test_location_index import table
 
@@ -54,6 +54,19 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(terms['aang'], 'Aang Home (development Jember Raya) (cluster)')  # the location alias comes first
         self.assertEqual(list(terms)[0], 'aang')
         self.assertIn('corner plot', terms['hook'])
+
+    def test_located_places_reach_the_prompt(self):
+        entries = [{'term': 'kapas krampung', 'canonical': 'kapas krampung', 'kind': 'location', 'parent': 'surabaya timur'},
+                   {'term': 'batu', 'canonical': 'batu', 'kind': 'location', 'parent': None},
+                   {'term': 'kt', 'canonical': 'kamar tidur -- jumlah kamar', 'kind': 'synonym', 'parent': None},
+                   {'term': 'nett', 'canonical': 'nett -- harga bersih', 'kind': 'synonym', 'parent': None}]
+        kept = prompt_glossary(entries)
+        self.assertIn('kapas krampung', kept)  # repeats the word but says which area it is in
+        self.assertNotIn('batu', kept)  # repeats the word and says nothing more
+        self.assertNotIn('nett', kept)
+        item = knowledge(list(kept.values()))
+        terms = {entry['term']: entry['meaning'] for entry in item.for_pair('Cari rumah Kapas Krampung', 'Dijual rumah Royal City', [], {})['glossary']}
+        self.assertEqual(terms['kapas krampung'], 'kapas krampung (location, inside surabaya timur)')
 
     def test_neighbours_from_the_table_when_the_engine_gives_no_location(self):
         item = knowledge()

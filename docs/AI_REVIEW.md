@@ -170,3 +170,11 @@ Regression coverage: `test_review_tracker_update.py` includes quota exhaustion, 
 - **Deploy notes.** Additive: one new table, no data migration. A company's last model that is not on the list falls back to the default. Integrations that send another model ID get HTTP 400 until the super admin adds that model.
 
 Regression coverage: `test_jev_review.py` (model list, streamed start, prompt), `test_review_context.py` (knowledge block), `test_report.py` (PDF Custom heading).
+
+### Places from Words & places (3 December 2026)
+
+A company glossary place that only repeats its own name ("kapas krampung" = "kapas krampung") used to be dropped from
+COMPANY KNOWLEDGE. It is now sent when it has a parent area: `"dr. soetomo" = dr. soetomo (location, inside surabaya
+pusat)`. Entries without a parent that only repeat the word are still left out (`prompt_glossary` in review_context.py).
+Built-in places (the parser's Surabaya hierarchy, e.g. Siwalankerto inside Wonocolo) are not sent yet.
+Regression: `test_review_context.KnowledgeTests.test_located_places_reach_the_prompt`.
