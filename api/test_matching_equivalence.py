@@ -2,6 +2,8 @@
 import io
 import json
 import os
+import sys
+import types
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -56,6 +58,16 @@ class CompareTests(unittest.TestCase):
     def test_explanation_difference_is_reported(self):
         result = eq.compare({('b', 'l'): row(explanation='["x"]')}, {('b', 'l'): row(explanation='["y"]')})
         self.assertEqual(result['examples']['changed'][0]['fields'], {'explanation': ['["x"]', '["y"]']})
+
+    def test_long_values_are_cut_around_the_first_difference(self):
+        common = 'x' * 1000
+        a, b = {('b', 'l'): row(explanation=common + 'one' + common)}, {('b', 'l'): row(explanation=common + 'two' + common)}
+        left, right = eq.compare(a, b)['examples']['changed'][0]['fields']['explanation']
+        self.assertIn('one', left)
+        self.assertIn('two', right)
+        self.assertLess(max(len(left), len(right)), 260)
+        self.assertEqual(eq._short_pair('abc', 'abd'), ('abc', 'abd'))
+        self.assertEqual(eq._short_pair(1.5, 2.5), ('1.5', '2.5'))
 
     def test_examples_are_limited(self):
         a = {(f'b{i}', 'l'): row() for i in range(20)}
@@ -137,8 +149,10 @@ class StubTests(ScenarioCase):
         found = [hit['payload']['postgres_id'] for hit in hits]
         self.assertTrue(all(hit['payload'].keys() == {'postgres_id'} for hit in hits))
         self.assertEqual([hit['score'] for hit in hits], sorted((hit['score'] for hit in hits), reverse=True))
-        # The text itself and its copy with another id score 1.0; the lowest id of the equal scores comes first.
-        self.assertEqual(found[:2], [ids['lower_id_copy'], ids['listing_monitored']])
+        # The text itself and its copy with another id score 1.0. Equal scores are ordered by point id, which for
+        # a document is derived from its (random) id: the pair is known, its order is not.
+        self.assertEqual(set(found[:2]), {ids['lower_id_copy'], ids['listing_monitored']})
+        self.assertEqual([(-hit['score'], hit['id']) for hit in hits], sorted((-hit['score'], hit['id']) for hit in hits))
         self.assertAlmostEqual(hits[0]['score'], 1.0, places=5)
         self.assertNotIn(ids['listing_rent'], found)          # rent-only listing: not in the sale transaction types
         self.assertNotIn(ids['buyer_new'], found)             # other document type
@@ -271,6 +285,93 @@ class EquivalenceTests(ScenarioCase):
                             '--candidate', 'legacy', '--qdrant', 'stub'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())['candidate'], 'legacy')
+
+    def test_candidate_that_differs_gives_equal_false_and_exit_code_one(self):
+        """A flag-controlled variant: the wrapper changes what the matcher finds only when the flag is set."""
+        import matcher
+        original = matcher.recompute_matches
+
+        def variant(*args, **kwargs):
+            if os.environ.get('XM_MATCHING_FAST') == '1':
+                with patch.object(matcher, 'qdrant_query', lambda *a, **k: []):
+                    return original(*args, **kwargs)
+            return original(*args, **kwargs)
+        with patch.object(matcher, 'recompute_matches', variant):
+            result = eq.replay(self.company_id, since=self.scenario.since, candidate='fast', qdrant='stub', runs=('candidate', 'full'))
+            self.assertIs(result['equal'], False)
+            self.assertGreater(result['comparisons']['candidate_vs_full']['matches']['semantic_only']['count'], 0)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = eq.main(['--company', self.company_id, '--scenario', 'replay', '--since', self.scenario.since.isoformat(),
+                                '--candidate', 'fast', '--qdrant', 'stub', '--runs', 'candidate,full'])
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out.getvalue())['equal'])
+
+    def test_the_stub_is_asked_and_answers_in_the_scenario(self):
+        result = eq.full_vs_full(self.company_id, qdrant='stub')
+        for run in result['runs']:
+            self.assertGreater(run['qdrant']['calls'], 0)
+            self.assertGreater(run['qdrant']['hits'], 0)
+            self.assertEqual(run['qdrant']['errors'], 0)
+        self.assertEqual((result['qdrant_errors'], result['warnings']), (0, []))
+
+    def test_a_qdrant_that_raises_is_reported_not_hidden(self):
+        def broken(*args, **kwargs):
+            raise ConnectionError('qdrant is down')
+        result = eq.full_vs_full(self.company_id, qdrant=broken)
+        self.assertTrue(result['equal'])  # both runs fell back to the same path ...
+        self.assertGreater(result['qdrant_errors'], 0)  # ... which the report no longer hides
+        self.assertIn('qdrant is down', result['warnings'][0])
+        self.assertEqual(result['runs'][0]['qdrant']['hits'], 0)
+        out = io.StringIO()
+        with patch('matcher.qdrant_query', broken), patch('qdrant.query', broken), redirect_stdout(out):
+            code = eq.main(['--company', self.company_id, '--scenario', 'full-vs-full'])
+        self.assertEqual(code, 2)
+        quiet = eq.full_vs_full(self.company_id, qdrant=lambda *args, **kwargs: [])
+        self.assertEqual(quiet['qdrant_errors'], 0)
+        self.assertIn('no hit', quiet['warnings'][0])
+
+    def test_a_module_with_any_name_cannot_commit_outside_the_session(self):
+        import db
+        probe = types.ModuleType('some_future_incremental_engine')
+        probe.connect = db.connect
+        sys.modules[probe.__name__] = probe
+        self.addCleanup(sys.modules.pop, probe.__name__)
+        with eq.Session(self.company_id, 'stub') as session:
+            self.assertIs(probe.connect(), session.shared)
+            with self.assertRaisesRegex(RuntimeError, 'outside the rolled-back session'):
+                db.psycopg.connect('postgresql://nobody@localhost/none')
+            with self.assertRaises(RuntimeError):
+                db.psycopg.Connection.connect('postgresql://nobody@localhost/none')
+            self.assertEqual(len(session.stray_connections), 2)
+            with self.assertRaisesRegex(RuntimeError, 'tried to open 2 database connection'):
+                session.run('stray')  # a matcher that swallowed the refusal still fails the run
+        self.assertIs(probe.connect, db.connect)
+        self.assertIsNot(db.connect, session.shared)
+
+    def test_a_failed_start_leaves_no_patch_or_scope_behind(self):
+        import db, matcher
+        from tenant import workspace_id
+        before = (workspace_id(), db.connect, matcher.connect, db.psycopg.connect)
+        with patch.object(eq.Session, '_patch_all', side_effect=RuntimeError('boom')):
+            with self.assertRaises(RuntimeError):
+                eq.Session(self.company_id, 'stub').__enter__()
+        self.assertEqual((workspace_id(), db.connect, matcher.connect, db.psycopg.connect), before)
+
+    def test_the_external_copy_makes_its_listing_group_monitored(self):
+        from matching_scope import load_matching_scope
+        from db import connect
+        from tenant import workspace_scope
+        ids = self.scenario.ids
+        with workspace_scope(self.company_id), connect() as conn:
+            scope = load_matching_scope(conn, self.company_id)
+            rows = {label: conn.execute(
+                'SELECT d.*, r.raw_text FROM xm.documents d JOIN xm.raw_messages r ON r.id=d.raw_message_id WHERE d.id=%s',
+                (ids[label],)).fetchone() for label in ('listing_external', 'listing_external_copy')}
+        original, copy = rows['listing_external'], rows['listing_external_copy']
+        self.assertEqual(original['content_key'], copy['content_key'])  # one group ...
+        self.assertFalse(scope.includes(original))                      # ... that only the copy puts on the watchlist
+        self.assertTrue(scope.includes(copy))
 
 
 if __name__ == '__main__':

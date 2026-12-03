@@ -20,12 +20,14 @@ import os
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 import db
 import progress as job_progress
+import psycopg
 from analysis_window import in_window_sql, window_start
 from embedding import embed
 from tenant import workspace_id, workspace_scope
@@ -41,8 +43,8 @@ BASELINES = {'legacy': {}, 'fast': {}, 'incremental': {'XM_INCREMENTAL_MATCHING'
 MATCH_FIELDS = ('score', 'location_score', 'land_score', 'building_score', 'price_score', 'semantic_score',
                 'explanation', 'status')
 GROUP_FIELDS = ('score', 'status')
-# Modules that may hold their own reference to connect / qdrant_query: the matcher and later variants of it.
-MATCHING_MODULES = ('matcher', 'matching')
+# Modules that must keep the real ``db.connect`` (they never take part in a matching run).
+KEEP_REAL_CONNECT = ('db', 'psycopg', '__main__', 'matching_equivalence')
 AUDIT_TYPES = ('incremental_shadow', 'matching_completed')
 
 
@@ -76,6 +78,18 @@ def group_rows(conn, company_id) -> dict:
 def _short(value, size=240):
     text = value if isinstance(value, str) else json.dumps(value)
     return text if len(text) <= size else text[:size] + '...'
+
+
+def _short_pair(left, right, size=240):
+    """Both values shortened to a window that holds the first difference (a long explanation often differs late)."""
+    if not (isinstance(left, str) and isinstance(right, str)) or max(len(left), len(right)) <= size:
+        return _short(left, size), _short(right, size)
+    at = next((i for i, (x, y) in enumerate(zip(left, right)) if x != y), min(len(left), len(right)))
+    start = max(0, at - size // 4)
+    def cut(text):
+        end = start + size
+        return ('...' if start else '') + text[start:end] + ('...' if len(text) > end else '')
+    return cut(left), cut(right)
 
 
 def semantic_explains(a, b) -> bool:
@@ -114,7 +128,7 @@ def compare(a: dict, b: dict, examples: int = 5) -> dict:
         return {'key': list(key), **{field: _short(value) for field, value in source[key].items()}}
 
     def change_example(key, fields):
-        return {'key': list(key), 'fields': {field: [_short(a[key].get(field)), _short(b[key].get(field))] for field in fields}}
+        return {'key': list(key), 'fields': {field: list(_short_pair(a[key].get(field), b[key].get(field))) for field in fields}}
 
     changed_fields = dict(changed)
     return {
@@ -217,9 +231,41 @@ class _SharedConnection:
         return getattr(self._conn, name)
 
 
-def _matching_modules():
+def _loaded_modules():
+    """Loaded modules that may keep their own reference to ``connect`` / ``qdrant_query`` (the matcher and whatever
+    variants of it exist): all of them, found by what they hold, not by name."""
     return [module for name, module in list(sys.modules.items())
-            if module is not None and (name in MATCHING_MODULES or name.startswith('matching_')) and name != __name__]
+            if module is not None and isinstance(getattr(module, '__dict__', None), dict)
+            and name not in KEEP_REAL_CONNECT]
+
+
+class _Tally:
+    """Counts what the matcher asks of Qdrant (real or stub): the matcher swallows every exception of the query and
+    falls back to the no-Qdrant path, so two runs that both fell back would look identical without this."""
+
+    def __init__(self):
+        self.calls = self.hits = self.errors = 0
+        self.last_error = None
+        self._lock = threading.Lock()
+
+    def snapshot(self):
+        return {'calls': self.calls, 'hits': self.hits, 'errors': self.errors}
+
+    def wrap(self, query):
+        def counted(*args, **kwargs):
+            try:
+                found = query(*args, **kwargs)
+            except Exception as problem:
+                with self._lock:
+                    self.calls += 1
+                    self.errors += 1
+                    self.last_error = f'{type(problem).__name__}: {problem}'
+                raise
+            with self._lock:
+                self.calls += 1
+                self.hits += len(found or ())
+            return found
+        return counted
 
 
 @contextmanager
@@ -245,15 +291,26 @@ class Session:
     """One transaction for the whole comparison. ``with Session(company) as s: s.run(...)``; leaving it rolls back.
 
     ``qdrant``: ``'real'`` (the configured Qdrant, read only), ``'stub'`` (``QdrantStub``) or any callable with the
-    ``qdrant.query`` signature."""
+    ``qdrant.query`` signature. While the session is active no other database connection can be opened (that would
+    be one nobody rolls back): it raises, and ``run`` fails if the matcher swallowed that error."""
 
     def __init__(self, company_id, qdrant='real'):
         self.company_id, self.qdrant_mode = company_id, qdrant
         self.conn = self.shared = self.stub = None
+        self.tally, self.stray_connections = _Tally(), []
         self._stack = []
 
     def __enter__(self):
+        try:
+            self._enter()
+        except BaseException:
+            self.__exit__(*sys.exc_info())  # undo the steps already taken; __exit__ is not called when __enter__ raises
+            raise
+        return self
+
+    def _enter(self):
         import matcher  # imported before the patches: its own references are what they replace
+        import qdrant
         scope = workspace_scope(self.company_id)
         scope.__enter__()
         self._stack.append(scope.__exit__)
@@ -266,21 +323,28 @@ class Session:
         elif callable(self.qdrant_mode):
             query = self.qdrant_mode
         else:
-            query = None
-        self._patch_all(query)
-        return self
+            query = qdrant.query
+        self._patch_all(self.tally.wrap(query), qdrant.query)
 
-    def _patch_all(self, query):
-        self._real_connect, self._fake_connect, self._fake_query = db.connect, (lambda: self.shared), query
-        patches = [patch.object(db, 'connect', self._fake_connect)]
-        for module in _matching_modules():
-            if getattr(module, 'connect', None) is self._real_connect:
-                patches.append(patch.object(module, 'connect', self._fake_connect))
-            if query is not None and hasattr(module, 'qdrant_query'):
-                patches.append(patch.object(module, 'qdrant_query', query))
-        if query is not None:
-            import qdrant
-            patches.append(patch.object(qdrant, 'query', query))
+    def _patch_all(self, query, real_query):
+        self._real_connect, self._fake_connect = db.connect, (lambda: self.shared)
+        self._real_query, self._fake_query = real_query, query
+        real_psycopg = psycopg.connect
+
+        def refuse(*args, **kwargs):
+            self.stray_connections.append('psycopg.connect')  # never the connection string: it holds the password
+            raise RuntimeError('matching_equivalence: a database connection was opened outside the rolled-back session')
+        patches = [patch.object(db, 'connect', self._fake_connect), patch.object(psycopg, 'connect', refuse),
+                   patch.object(psycopg.Connection, 'connect', classmethod(lambda cls, *args, **kwargs: refuse(*args)))]
+        for module in _loaded_modules():
+            for name, value in list(vars(module).items()):
+                if name == 'connect' and value is self._real_connect:
+                    patches.append(patch.object(module, name, self._fake_connect))
+                elif isinstance(value, types.MethodType) and value == real_psycopg:  # from psycopg import connect
+                    patches.append(patch.object(module, name, refuse))
+                elif name == 'qdrant_query' and value is real_query:
+                    patches.append(patch.object(module, name, query))
+        patches.append(patch.object(sys.modules['qdrant'], 'query', query))
         for item in patches:
             item.start()
             self._stack.append(lambda *exc, item=item: item.stop())
@@ -289,15 +353,12 @@ class Session:
     def _unbind_fakes(self):
         """A module first imported while the patches were on (``from db import connect`` inside a function) keeps the
         fake after the session: put the real ones back."""
-        real_query = None
-        if self._fake_query is not None:
-            import qdrant
-            real_query = qdrant.query
-        for module in _matching_modules():
-            if getattr(module, 'connect', None) is self._fake_connect:
+        for module in _loaded_modules():
+            namespace = vars(module)
+            if namespace.get('connect') is self._fake_connect:
                 module.connect = self._real_connect
-            if real_query is not None and getattr(module, 'qdrant_query', None) is self._fake_query:
-                module.qdrant_query = real_query
+            if namespace.get('qdrant_query') is self._fake_query:
+                module.qdrant_query = self._real_query
 
     def __exit__(self, *exc):
         error = None
@@ -319,12 +380,16 @@ class Session:
         """One ``recompute_matches`` with ``env`` as the matching flags; returns the run's rows and timings."""
         import matcher
         after = self.conn.execute('SELECT coalesce(max(id),0) AS id FROM xm.audit_events').fetchone()['id']
+        asked = self.tally.snapshot()
         started = time.perf_counter()
         # The matcher prints its progress to stdout; the CLI keeps stdout for the JSON.
         with flags(env), redirect_stdout(sys.stderr), job_progress.active(job_progress.NoProgress()):
             inserted = matcher.recompute_matches(self.company_id, limit_per_request, source=source,
                                                  matching_mode=matching_mode)
         seconds = time.perf_counter() - started
+        if self.stray_connections:
+            raise RuntimeError(f'run {name!r} tried to open {len(self.stray_connections)} database connection(s) outside the '
+                               f'rolled-back session: {self.stray_connections[:3]}')
         rows = match_rows(self.conn, self.company_id)
         audit = [{'event_type': row['event_type'], **row['details']} for row in self.conn.execute(
             '''SELECT event_type, details FROM xm.audit_events WHERE company_id=%s AND id>%s AND event_type=ANY(%s)
@@ -332,7 +397,9 @@ class Session:
         peak = self._peak_rss_mb()
         return {'name': name, 'env': dict(env or {}), 'source': source, 'inserted': inserted, 'rows': rows,
                 'groups': group_rows(self.conn, self.company_id) if groups else None, 'seconds': round(seconds, 2),
-                'peak_rss_mb': peak, 'audit': audit}
+                'peak_rss_mb': peak, 'audit': audit,
+                'qdrant': {key: value - asked[key] for key, value in self.tally.snapshot().items()},
+                'qdrant_last_error': self.tally.last_error}
 
     @staticmethod
     def _peak_rss_mb():
@@ -371,8 +438,23 @@ class Session:
 # -- scenarios --------------------------------------------------------------------------------------------------
 
 def _summary(run):
-    return {key: run[key] for key in ('name', 'env', 'source', 'inserted', 'seconds', 'peak_rss_mb', 'audit')} | {
+    return {key: run[key] for key in ('name', 'env', 'source', 'inserted', 'seconds', 'peak_rss_mb', 'audit', 'qdrant')} | {
         'rows': len(run['rows'])}
+
+
+def _qdrant_warnings(runs) -> list:
+    """What the verdict of equal does not show: a Qdrant that raised (the matcher then ran without it) or that never
+    found anything, so the semantic path was not exercised."""
+    runs = list(runs)
+    errors = sum(run['qdrant']['errors'] for run in runs)
+    warnings = []
+    if errors:
+        last = next((run['qdrant_last_error'] for run in reversed(runs) if run['qdrant_last_error']), None)
+        warnings.append(f'Qdrant raised {errors} error(s) (last: {last}); the matcher fell back to the no-Qdrant path, '
+                        'so the semantic part of the comparison is not valid.')
+    elif sum(run['qdrant']['hits'] for run in runs) == 0:
+        warnings.append('Qdrant returned no hit in any run: the semantic path was not exercised.')
+    return warnings
 
 
 def _compare_runs(reference, other, examples):
@@ -394,7 +476,8 @@ def full_vs_full(company_id, *, qdrant='real', groups=False, examples=5, env=Non
         verdict = _compare_runs(first, second, examples)
         return {'scenario': 'full-vs-full', 'company_id': company_id, 'qdrant': _qdrant_name(qdrant),
                 'runs': [_summary(first), _summary(second)], 'comparisons': {'full_1_vs_full_2': verdict},
-                'equal': verdict['equal']}
+                'equal': verdict['equal'], 'qdrant_errors': first['qdrant']['errors'] + second['qdrant']['errors'],
+                'warnings': _qdrant_warnings([first, second])}
     if session is not None:
         return go(session)
     with Session(company_id, qdrant) as active:
@@ -444,7 +527,8 @@ def replay(company_id, *, since=None, candidate='incremental', qdrant='real', gr
         result = {'scenario': 'replay', 'company_id': company_id, 'candidate': candidate, 'qdrant': _qdrant_name(qdrant),
                   'since': moment.isoformat(), 'documents_hidden': len(hidden),
                   'runs': [_summary(done[name]) for name in ('baseline', 'candidate', 'full') if name in done],
-                  'comparisons': comparisons, 'equal': comparisons['candidate_vs_full']['equal'] if 'candidate_vs_full' in comparisons else None}
+                  'comparisons': comparisons, 'equal': comparisons['candidate_vs_full']['equal'] if 'candidate_vs_full' in comparisons else None,
+                  'qdrant_errors': sum(run['qdrant']['errors'] for run in done.values()), 'warnings': _qdrant_warnings(done.values())}
         if not hidden:
             result['warning'] = 'No document was created after --since: nothing was replayed. Use --since last-import.'
         return result
@@ -496,6 +580,10 @@ def main(argv=None) -> int:
         summary = replay(args.company, since=args.since, candidate=args.candidate, candidate_env=extra,
                          runs=tuple(part.strip() for part in args.runs.split(',') if part.strip()), **common)
     print(json.dumps(summary, indent=2, default=str))
+    for warning in summary['warnings']:
+        print('WARNING:', warning, file=sys.stderr)
+    if summary['qdrant_errors']:
+        return 2  # the verdict cannot be trusted
     return 0 if summary['equal'] in (True, None) else 1
 
 
