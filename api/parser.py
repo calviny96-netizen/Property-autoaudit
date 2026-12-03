@@ -660,8 +660,15 @@ def _range_from_line(line: str) -> tuple[float | None, float | None]:
     if dimension:
         result = _number(dimension.group(1)) * _number(dimension.group(2))
         return result, result
-    minimum = re.search(r"\bmin(?:imal|im)?\.?\s*(\d+(?:[.,]\d+)?)", line)
-    maximum = re.search(r"\b(?:maks(?:imal)?|max)\.?\s*(\d+(?:[.,]\d+)?)", line)
+    # "LT5000-9000 ┃ lebar min40-50": a bound written for the frontage or depth is not the area's.
+    bounded = re.split(r"\b(?:lebar|lbr|panjang|pjg)\b", line)[0]
+    minimum = re.search(r"\bmin(?:imum|imal|im)?\.?\s*(\d+(?:[.,]\d+)?)", bounded)
+    maximum = re.search(r"\b(?:maks(?:imal|imum)?|max(?:imum)?)\.?\s*(\d+(?:[.,]\d+)?)", bounded)
+    # "minim 2000- 2500", "minimal 2000 s/d 3000": a range after "min" keeps its upper end ("LB min 220 - 2 lantai" does not).
+    min_range = re.search(r"\bmin(?:imum|imal|im)?\.?\s*(\d+(?:[.,]\d+)?)\s*(?:m2|m²|meter|mtr|m)?\s*(?:-|–|s/d|sampai|sd)\s*"
+                          r"(\d+(?:[.,]\d+)?)(?!\s*(?:lantai|lt|tingkat|storeys?|floors?)\b)", bounded)
+    if min_range and not maximum and _number(min_range[1]) <= _number(min_range[2]):
+        return _number(min_range[1]), _number(min_range[2])
     if minimum or maximum:
         return _number(minimum[1]) if minimum else None, _number(maximum[1]) if maximum else None
     # "LB 220 - 2 lantai": a floor count after a dash is not the upper end of the area.
@@ -670,10 +677,10 @@ def _range_from_line(line: str) -> tuple[float | None, float | None]:
     if ranged:
         lo, hi = _number(ranged.group(1)), _number(ranged.group(2))
         return (lo, lo) if lo > hi else (lo, hi)  # an inverted range is malformed: the stated value counts
-    value = re.search(r"(?:>|min(?:imal|im)?\.?|mulai)\s*(\d+(?:[.,]\d+)?)", line)
+    value = re.search(r"(?:>|min(?:imum|imal|im)?\.?|mulai)\s*(\d+(?:[.,]\d+)?)", line)
     if value:
         return _number(value.group(1)), None
-    value = re.search(r"(?:<|maks(?:imal)?\.?|max)\s*(\d+(?:[.,]\d+)?)", line)
+    value = re.search(r"(?:<|maks(?:imal|imum)?\.?|max(?:imum)?)\s*(\d+(?:[.,]\d+)?)", line)
     if value:
         return None, _number(value.group(1))
     values_with_unit = re.findall(r"(\d+(?:[.,]\d+)?)\s*(?:m2|m²|meter|mtr)\b", line)
@@ -692,7 +699,7 @@ _AREA_RES = {kind: re.compile(pattern + r"(?:[ \t]+(?:gudang|kantor|total|keselu
                               # v4.4: "Bangunan ideal ≥200 m²", "LB idealnya 300": the ideal size a buyer states.
                               r"(?:(?:sekitar|kurang\s+lebih|kurleb|kira[\s-]*kira|kira2|approx\.?|ideal(?:nya)?)\s*[:=]?\s*)?"
                               # "LT : +/- 480 m2", "LT (144m2)": a sign or a bracket may open the value.
-                              r"((?:(?:min(?:imal|im)?|max|maks(?:imal)?)\.?\s*)?[*+±~\-\s(=/@]*[<>≥≤]?=?[\d].*?)(?=\n|\b(?:lt|lb|kt|km|harga|budget|bangunan|sertifikat|hadap)\b|(?<=m2)\s|$)")
+                              r"((?:(?:min(?:imum|imal|im)?|max(?:imum)?|maks(?:imal|imum)?)\.?\s*)?[*+±~\-\s(=/@]*[<>≥≤]?=?[\d].*?)(?=\n|\b(?:lt|lb|kt|km|harga|budget|bangunan|sertifikat|hadap)\b|(?<=m2)\s|$)")
              # "LT375", "LB200" glued to their value (never "Lt3", the third floor); "L.Tanah", "Luas lahan", "L.Bang".
              for kind, pattern in {"land": r"(?:luas\s+tanah|\blt(?:\b|(?=\d{2}))|luasan\s+tanah|\bl\.?\s*tanah|luas\s+lahan)",
                                    "building": r"(?:luas\s+bangunan|\blb(?:\b|(?=\d{2}))|bangunan|\bl\.?\s*bang(?:unan)?\b)"}.items()}
@@ -1698,6 +1705,8 @@ _STRICT_ELSE = re.compile(
     r"|(?:lokasi|area|daerah)\s+lain\s+(?:" + _STRICT_NEG + r")"
     r"|(?:" + _STRICT_NEG + r")\s*(?:lokasi|area|daerah|tempat)\s+lain"
     r"|di\s*luar\s+(?:itu|ini|(?:lokasi|area|daerah)\s+(?:itu|ini|tsb|tersebut))\s*,?\s*(?:" + _STRICT_NEG + r"))")
+_STRICT_NEGATED = re.compile(r"\b(?:tidak|tdk|gak|ga|g|gk|nggak|ngga|enggak|ndak|tak)\s*$")
+_OUTSIDE_ALLOWED = re.compile(r"\b(?:bisa|boleh|bs|blh)\s+(?:juga\s+)?(?:di\s*)?luar\b")
 _STRICT_SUFFIX = re.compile(r"\bonly\b|(?<=\w)only\b")
 _STRICT_PREFIX = re.compile(
     r"\b(?P<marker>only|hanya|khusus|wajib|harus)\b(?P<mau>(?:\s+(?:mau|mencari|cari|dicari|yang|yg|area|daerah|lokasi|kawasan|wilayah|di|in|at|seputar|cluster|perumahan|komplek|kompleks)\b|\s*:)*)\s*(?P<phrase>[^\n]{2,90})")
@@ -1801,6 +1810,9 @@ def _strict_locations(lines, places, wanted):
                 if not known and short and _PLACE_CUE.search(segment):
                     hits += _free_places(_clean_phrase(before))
         for m in _STRICT_PREFIX.finditer(positive):
+            # "tdk harus surabaya", "gak harus di sidoarjo": a negated marker allows other areas.
+            if _STRICT_NEGATED.search(positive[:m.start()]):
+                continue
             phrase = _clean_phrase(m.group("phrase"))
             # "hanya 1 jam dari Surabaya", "hanya dekat tol": distance or proximity, not an area.
             if re.match(r"\s*(?:\d|dekat|dkt|near|sekitar|deket)", m.group("phrase")) or \
@@ -1829,6 +1841,8 @@ def _strict_locations(lines, places, wanted):
             gap = re.findall(r"[a-z]+", head[ends[-1]:]) if ends else None
             if not near.search(head) and gap is not None and len(gap) <= 2 and not any(_PHRASE_STOP.search(w) for w in gap):
                 hits += places.recognize(head, strict=True)
+        if _OUTSIDE_ALLOWED.search(positive):
+            hits = []  # "bisa luar surabaya": the buyer accepts other areas, so nothing on this line is exclusive
         found += [p for p in hits if not (p == "surabaya" and len(hits) > 1)]
         previous = line
     out = []
@@ -1951,7 +1965,7 @@ def facing_directions(lower, listing=False):
 
 
 _REQUEST_SIZE_LINE = re.compile(r"^\W*(?:gudang|tanah|lahan|kavling|kav|kaveling|pabrik|warehouse)(?:\s+kosong)?\s*[:=]?\s*"
-                                r"((?:min(?:imal|im)?\.?\s*|[±~]\s*)?\d+(?:[.,]\d+)*(?:\s*(?:-|–|s/d|sd|sampai|hingga)\s*\d+(?:[.,]\d+)*)?)"
+                                r"((?:min(?:imum|imal|im)?\.?\s*|[±~]\s*)?\d+(?:[.,]\d+)*(?:\s*(?:-|–|s/d|sd|sampai|hingga)\s*\d+(?:[.,]\d+)*)?)"
                                 r"\s*(m2|m²|meter|mtr|m\b|ha\b|hektar\w*)?\W*$")
 
 
