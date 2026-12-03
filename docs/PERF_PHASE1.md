@@ -352,3 +352,10 @@ atau maintenance yang `queued` atau `processing`. Worker mengambil lease perusah
 `nightly_attempt_at` (jadi tidak dobel dan tidak diulang kalau gagal), lalu memanggil `recompute_matches` penuh
 tanpa reindex (`source='recompute'`, yang selalu hitung penuh dan mencatat state baru). Error ditangkap dan lease
 dilepas di `finally`.
+
+## 12. Status akhir (4 Des 2026, dini hari)
+
+- `origin/main` (`c63f3c4`) sudah berisi gelombang 1 (fast path, worker lanes, harness), cabang samping (strict mode per sales, parser, Ignore Memory Matching) dan batch paralel AI Review, lewat push dari sesi strict mode atas permintaan user.
+- `perf/phase1` = `origin/main` + gelombang 2 (incremental matching, bagian 11). Selisihnya 9 file, semua aditif; `XM_INCREMENTAL_MATCHING` default `off`, jadi tanpa flag perilakunya sama dengan main. Tabel `xm.matching_state` dan `xm.matching_hits` dibuat migrasi tapi tidak diisi selama flag `off`.
+- Full suite di atas `perf/phase1` (DB tes baru tiap mode): flag off, `XM_MATCHING_FAST=1`, dan `XM_MATCHING_FAST=1 XM_INCREMENTAL_MATCHING=on` masing-masing 904 tes, 8 gagal yang sama: 6 lama (scope_lock ×2, scope_update_queue ×1, v4_features ×3) dan 2 yang tergantung jam (v50_platform, v50_progress), yang juga gagal di base.
+- Rollout yang disarankan setelah deploy: `XM_MATCHING_FAST=1` dulu, lalu `XM_INCREMENTAL_MATCHING=shadow` beberapa hari sambil membaca audit `incremental_shadow`, baru `on`. Rollback kapan saja: hapus flag dan restart worker.
