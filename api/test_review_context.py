@@ -177,7 +177,11 @@ class StrictModeTests(unittest.TestCase):
         strict = knowledge(preferences={self.BUYER_SALES: {'strict_location': True, 'strict_size': True}}).for_pair(
             self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
         lines = knowledge_text(strict).splitlines()
-        self.assertIn("Strict location: yes (preference of the buyer's sales): only the city/area the buyer named, no nearby alternatives", lines)
+        self.assertIn("Strict location: yes (preference of the buyer's sales): only the city/regency the buyer named; inside it, only the named area "
+                      'or a nearby cluster within the company radius', lines)
+        # Strict mode comes on top of the company knowledge, never in place of it.
+        self.assertIn('Tolerances (preference of the buyer', '\n'.join(lines))
+        self.assertTrue(lines[0].startswith('COMPANY KNOWLEDGE'))
         self.assertIn("Strict size: yes (preference of the buyer's sales): a single number is a target; the tolerance applies below and above it", lines)
         self.assertNotIn(self.BUYER_SALES, '\n'.join(lines))
         plain = knowledge().for_pair(self.BUYER, self.LISTING, [], {})
@@ -216,7 +220,9 @@ class StrictModeTests(unittest.TestCase):
         both = knowledge(preferences={self.BUYER_SALES: {'strict_location': True, 'strict_size': True, 'review_instructions': 'Jangan tawarkan luar Sidoarjo'}})
         system = ai_review.system_text(self.item(both.for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], []), 'Cek SHM'))
         self.assertTrue(system.startswith(ai_review.SYSTEM_PROMPT + '\n\nSales strict mode.'))
-        for rule in ('Kota Batu for a buyer who asked for Sidoarjo', 'never use "Need buyer approval" for the location',
+        for rule in ('Kota Batu, Malang, Pasuruan or Mojokerto for a buyer who asked for Sidoarjo', 'come on top of COMPANY KNOWLEDGE',
+                     'another cluster fits only when COMPANY KNOWLEDGE says it is a nearby alternative within the company radius',
+                     'farther than the company radius, or whose place the location table does not establish',
                      '"bisa luar …", "atau dekat …", "tidak harus …"', '"LT 1000" allows 850 to 1150 m2',
                      'A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance',
                      '"min X" allows X minus the "below" tolerance up to X plus the "above" tolerance'):

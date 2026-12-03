@@ -255,7 +255,7 @@ def knowledge_text(knowledge):
         strict = strict_mode(knowledge)
         source = _TOLERANCE_SOURCE.get(knowledge['tolerances'].get('source'), 'company setting')
         if strict.get('strict_location'):
-            lines.append(f'Strict location: yes ({source}): only the city/area the buyer named, no nearby alternatives')
+            lines.append(f'Strict location: yes ({source}): only the city/regency the buyer named; inside it, only the named area or a nearby cluster within the company radius')
         if strict.get('strict_size'):
             lines.append(f'Strict size: yes ({source}): a single number is a target; the tolerance applies below and above it')
     if knowledge['exclusions']:

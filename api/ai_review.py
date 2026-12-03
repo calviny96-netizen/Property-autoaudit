@@ -34,7 +34,7 @@ from company import MatchingFilterDefaults, company_row
 from db import connect
 from parser import clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
-from review_context import Knowledge, knowledge_text, row_phones, strict_mode, tolerance_values
+from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
 
 router = APIRouter(prefix='/ai')
@@ -372,8 +372,8 @@ Never invent facts that are not in the texts."""
 
 # Prompt review-v6: appended to SYSTEM_PROMPT only for a pair whose chosen sales has strict mode on (strict_rules); the
 # COMPANY KNOWLEDGE block then carries the matching "Strict location: yes" / "Strict size: yes" lines.
-STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
-STRICT_LOCATION_RULE = """- Strict location: the listing must be in the city or regency the buyer named, and also in the district, area or cluster when the buyer named one. A listing in another city or regency (Kota Batu for a buyer who asked for Sidoarjo), in another district, or in another cluster is a reject. There are no nearby alternatives: a cluster within the company radius or another area in the same region does not fit, and never use "Need buyer approval" for the location. Areas the buyer explicitly allows still fit ("bisa luar …", "atau dekat …", "tidak harus …"). When the buyer names no area at all, the area is not a failure. When the listing names only a wider area that contains the buyer's area, recommend with an issue to confirm the address."""
+STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below come on top of COMPANY KNOWLEDGE (company settings and tolerances, places, distances, company radius and glossary): keep using all of it. They apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
+STRICT_LOCATION_RULE = """- Strict location: the listing must be in the city or regency the buyer named. Another city or regency is always a reject, even when it is close (Kota Batu, Malang, Pasuruan or Mojokerto for a buyer who asked for Sidoarjo). Inside that city or regency, follow COMPANY KNOWLEDGE: the area, district or cluster the buyer named fits; another cluster fits only when COMPANY KNOWLEDGE says it is a nearby alternative within the company radius, with the distance in km in the reasons and the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". A listing farther than the company radius, or whose place the location table does not establish and that is not clearly inside the area the buyer named, is a reject (not "Need buyer approval", not "unsure"). Another area of the same region is not enough on its own. Areas the buyer explicitly allows still fit ("bisa luar …", "atau dekat …", "tidak harus …"). When the buyer names no area at all, the area is not a failure. When the listing names only a wider area that contains the buyer's area, recommend with an issue to confirm the address."""
 STRICT_SIZE_RULE = """- Strict size: a single number ("LT 1000", "LB 300", "± 1000 m", "1000 an") is a target, so the land or building tolerances of the Tolerances line apply below it as well as above it, even when the buyer did not write "min": the listing must lie between the target minus the "below" tolerance and the target plus the "above" tolerance (with 15 %, "LT 1000" allows 850 to 1150 m2). "min X" allows X minus the "below" tolerance up to X plus the "above" tolerance. A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance. A listing outside these limits is a reject, and a minimum is never relaxed further because the buyer did not mark it strict. Give the limits in the reasons. A size the listing does not state stays an issue."""
 
 
@@ -963,6 +963,8 @@ def plan_steps(conn, scope):
     for item in items:
         first.setdefault(item['input_hash'], item)
     calls = [item for key, item in first.items() if key not in cached]
+    for item in items:
+        item['reuse'] = item['input_hash'] in cached  # read by split_estimate; not stored
     if decision:  # no text output: input tokens only
         tokens_in, tokens_out = sum(decision_tokens(item) for item in calls), 0
     else:
@@ -987,7 +989,64 @@ def plan_steps(conn, scope):
         'by_direction': {direction: sum(1 for item in items if item['direction'] == direction) for direction in ('property', 'buyer')},
         'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or '')),
     }
+    batches = sales_batches(conn, items)
+    if len(batches) > 1 or (batches and batches[0][0]):
+        estimate['sales_batches'] = [{'label': batch_label(sales), 'pairs': len(part)} for sales, part in batches]
     return items, estimate, info
+
+
+# ---------------------------------------------------------------- one batch per sales with a preference (review-v6)
+def pair_sales_phone(item):
+    """The watchlist number whose AI Review preference applies to this pair (buyer's sales first), or None."""
+    tolerance = ((item.get('hints') or {}).get('knowledge') or {}).get('tolerances') or {}
+    return tolerance.get('phone') if tolerance.get('source') in ('buyer_sales', 'listing_sales') else None
+
+
+def batch_label(sales):
+    return 'Company setting' if not sales else f"Sales {sales['label'] or sales['phone']}"
+
+
+def sales_batches(conn, items):
+    """[(sales, items)]: the pairs without a sales preference first (sales None), then one batch per watchlist number
+    with an AI Review preference (tolerances, strict mode or custom prompt), because that sales number has its own prompt
+    and requirements. A company without sales preferences gets one batch [(None, items)], exactly as before."""
+    default, by_phone = [], {}
+    for item in items:
+        phone = pair_sales_phone(item)
+        (by_phone.setdefault(phone, []) if phone else default).append(item)
+    if not by_phone:
+        return [(None, items)] if items else []
+    labels = {row['phone']: row['label'] for row in conn.execute(
+        'SELECT phone,label FROM xm.tracked_sales WHERE company_id=current_setting(\'xm.workspace_id\') AND phone=ANY(%s)',
+        (list(by_phone),)).fetchall()}
+    out = [(None, default)] if default else []
+    for phone, part in sorted(by_phone.items(), key=lambda entry: ((labels.get(entry[0]) or entry[0]).lower(), entry[0])):
+        knowledge = part[0]['hints']['knowledge']
+        tolerance, strict = knowledge['tolerances'], strict_mode(knowledge)
+        out.append(({'phone': phone, 'label': labels.get(phone), 'tolerances': {field: tolerance[field] for field in PREFERENCE_FIELDS},
+                     'strict_location': bool(strict.get('strict_location')), 'strict_size': bool(strict.get('strict_size')),
+                     'custom_prompt': strict.get('review_instructions'),
+                     'rules': '\n\n'.join(text for text in (strict_rules(knowledge), sales_prompt(knowledge)) if text)}, part))
+    return out
+
+
+def split_estimate(estimate, part):
+    """The estimate of one batch of a split run: counts of its own pairs, tokens and cost shared by the calls it makes."""
+    unique = {item['input_hash']: item for item in part}
+    calls = sum(1 for item in unique.values() if not item.get('reuse'))
+    share = calls / estimate['to_call'] if estimate.get('to_call') else 0
+    groups = {}
+    for item in part:
+        group = groups.setdefault(item['group_key'], {'key': item['group_key'], 'title': item['group_title'], 'pairs': 0})
+        group['pairs'] += 1
+    out = {key: value for key, value in estimate.items() if key != 'sales_batches'}
+    out.update({'pairs': len(part), 'unique_inputs': len(unique), 'cached': len(unique) - calls, 'to_call': calls,
+                'tokens_in': round(estimate['tokens_in'] * share), 'tokens_out': round(estimate['tokens_out'] * share),
+                'cost': round(estimate['cost'] * share, 6) if estimate.get('cost') is not None else None,
+                'by_status': {status: sum(1 for item in part if item['engine_status'] == status) for status in STATUS_ORDER},
+                'by_direction': {direction: sum(1 for item in part if item['direction'] == direction) for direction in ('property', 'buyer')},
+                'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or ''))})
+    return out
 
 
 def estimate_steps(conn, scope, request):
@@ -1066,7 +1125,7 @@ def create_steps(conn, scope, request):
     if scope.request_id:
         previous = conn.execute("SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id') AND request_id=%s", (scope.request_id,)).fetchone()
         if previous:
-            return run_summary(conn, previous['id'])
+            return run_with_batches(conn, previous['id'])
     charged = current_user(request)['role'] != 'admin'
     month = credit_month()
     if charged and review_credits(conn, month)['remaining'] <= 0:
@@ -1082,20 +1141,32 @@ def create_steps(conn, scope, request):
     items, estimate, info = yield from plan_steps(conn, scope)
     if not items:
         raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
-    run_id = uuid.uuid4()
     payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
                'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
                'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
                'credits_charged': 1 if charged else 0}
-    conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
-      VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
-      (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(payload),
-       json.dumps(estimate, default=str), scope.request_id))
+    # Pairs of a sales number with an AI Review preference get their own run (its own prompt and requirements); the
+    # runs of one start share one credit, charged on the first. Without sales preferences: one run, as before.
+    batches = sales_batches(conn, items)
+    split = len(batches) > 1 or bool(batches[0][0])
+    run_ids = [uuid.uuid4() for _ in batches]
     columns = ('run_id', 'company_id', *ITEM_COLUMNS)
-    with conn.cursor() as cursor:
-        cursor.executemany(
-            f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
-            [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in items])
+    for index, ((sales, part), run_id) in enumerate(zip(batches, run_ids)):
+        run_payload, run_estimate = payload, estimate
+        if split:
+            run_payload = {**payload, 'credits_charged': payload['credits_charged'] if index == 0 else 0,
+                           'batch_group': str(run_ids[0]), 'batch_index': index + 1, 'batch_count': len(batches),
+                           'batch_label': batch_label(sales), 'sales_batch': sales}
+            run_estimate = split_estimate(estimate, part)
+            part = [{**item, 'position': position} for position, item in enumerate(part)]
+        conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
+          VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
+          (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(run_payload),
+           json.dumps(run_estimate, default=str), scope.request_id if index == 0 else None))
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
+                [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in part])
     if charged:  # the first run of a month starts the count again; unused credits do not carry over
         conn.execute('''UPDATE xm.app_preferences SET ai_review_credits_used=CASE WHEN ai_review_credits_month=%s
             THEN ai_review_credits_used+1 ELSE 1 END, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')''',
@@ -1103,7 +1174,17 @@ def create_steps(conn, scope, request):
     else:  # company accounts do not choose a model; only the super admin's runs change the company's last model
         conn.execute("UPDATE xm.app_preferences SET ai_review_model=%s WHERE company_id=current_setting('xm.workspace_id')", (scope.model,))
     conn.commit()
-    return run_summary(conn, run_id)
+    return run_with_batches(conn, run_ids[0])
+
+
+def run_with_batches(conn, run_id):
+    """The run summary; a run that was split per sales also lists every run of its start in ``batches`` (first one first)."""
+    summary = run_summary(conn, run_id)
+    group = (summary.get('payload') or {}).get('batch_group')
+    if group:
+        rows = conn.execute(RUN_SQL + " AND r.payload->>'batch_group'=%s ORDER BY (r.payload->>'batch_index')::int", (group,)).fetchall()
+        summary['batches'] = [_summary(row) for row in rows]
+    return summary
 
 
 @router.post('/review-runs', status_code=202)
@@ -1185,7 +1266,7 @@ def list_runs(limit: int = 30, offset: int = 0):
 @router.get('/review-runs/{run_id}')
 def get_run(run_id: uuid.UUID):
     with connect() as conn:
-        return run_summary(conn, run_id)
+        return run_with_batches(conn, run_id)
 
 
 @router.post('/review-runs/{run_id}/cancel')

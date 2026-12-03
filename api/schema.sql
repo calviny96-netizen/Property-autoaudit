@@ -759,6 +759,11 @@ CREATE TABLE IF NOT EXISTS xm.ai_external_batches (
  imported_hash text
 );
 CREATE INDEX IF NOT EXISTS ai_external_batches_company_idx ON xm.ai_external_batches(company_id);
+-- external-v2: the prompt version of the snapshot (NULL = external-v1, no company knowledge), the batches created by one
+-- request (one per sales number with an AI Review preference, plus the company batch) and that batch's sales rules.
+ALTER TABLE xm.ai_external_batches ADD COLUMN IF NOT EXISTS prompt_version text;
+ALTER TABLE xm.ai_external_batches ADD COLUMN IF NOT EXISTS batch_group uuid;
+ALTER TABLE xm.ai_external_batches ADD COLUMN IF NOT EXISTS sales jsonb;
 
 -- v4.10: one public ID per message *content*. content_key = md5 of the normalised part text (parser.content_hash:
 -- no signature, links, phone numbers, emoji or punctuation; case-folded). NULL = not computed yet: grouping then

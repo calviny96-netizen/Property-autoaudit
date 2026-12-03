@@ -31,7 +31,7 @@ export const MAX_INSTRUCTIONS = 4000;
 type StrictField = 'strict_location' | 'strict_size';
 const STRICT: { key: StrictField; label: string; help: string; short: string }[] = [
   { key: 'strict_location', label: 'Strict location', short: 'Strict location',
-    help: 'Only the city/area the buyer named, no nearby alternatives. Areas the buyer allows (“bisa luar …”) still count.' },
+    help: 'Only the city/regency the buyer named; never another city. Inside it, the named area or a nearby cluster within the company radius (location table). Areas the buyer allows (“bisa luar …”) still count.' },
   { key: 'strict_size', label: 'Strict size', short: 'Strict size',
     help: 'A single number is a target; the LT and LB tolerances above apply below it as well as above it.' },
 ];

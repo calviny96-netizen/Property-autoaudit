@@ -573,13 +573,24 @@ export type JevEstimate = {
   cost: number | null; price_varies: boolean; pricing: AiPricing | null;
   by_status: Record<Temperature, number>; by_direction: Record<Direction, number>;
   groups: { key: string; title: string; pairs: number }[];
+  /** The reviews this start becomes when sales numbers with a preference get their own review. */
+  sales_batches?: { label: string; pairs: number }[];
 };
 export type JevRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+/** The sales number of a review that was split off because that sales number has an AI Review preference (review-v6). */
+export type JevSalesBatch = {
+  phone: string; label: string | null; tolerances: Record<SalesPreferenceField, number>;
+  strict_location: boolean; strict_size: boolean; custom_prompt: string | null; rules: string;
+};
+/** Present when one start was split into one review per sales number with a preference, plus the company review. */
+export type JevBatchInfo = { batch_group?: string; batch_index?: number; batch_count?: number; batch_label?: string; sales_batch?: JevSalesBatch | null };
 export type JevRun = {
   id: string; model: string; model_label: string; prompt_version: string; group_by: GroupBy; status: JevRunStatus; error: string | null;
   created_at: string; started_at: string | null; finished_at: string | null; key_id: string | null; key_label: string | null;
   key_masked: string | null; created_by_name: string | null;
-  payload: Partial<JevScope> & { credits_charged?: number; model_label?: string; system_prompt?: string; decision_questions?: Record<string, unknown> }; estimate: Partial<JevEstimate>;
+  payload: Partial<JevScope> & JevBatchInfo & { credits_charged?: number; model_label?: string; system_prompt?: string; decision_questions?: Record<string, unknown> }; estimate: Partial<JevEstimate>;
+  /** Every review of the same start when it was split per sales (first one first). */
+  batches?: JevRun[];
   total: number; done: number; failed: number; pending: number; cached: number; recommend: number; reject: number; unsure: number;
   overrides: number; cost: number; cost_estimated: boolean; tokens_in: number; tokens_out: number;
 };

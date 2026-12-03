@@ -1,6 +1,7 @@
 """AI Review over real HTTP + PostgreSQL with a fake OpenRouter (no network, no real API key)."""
 import io
 import json
+import uuid
 import os
 import re
 import stat
@@ -369,6 +370,64 @@ class RunTests(JevCase):
             self.assertIn('Tolerances (company setting): price up to 15 % above the budget ceiling', content)
         for content in contents:
             self.assertNotIn(SALES_A, content)
+
+    def test_sales_with_a_preference_gets_its_own_review(self):
+        # review-v6: the pairs of a sales number with an AI Review preference are a separate review with its own rules;
+        # the reviews of one start share one credit.
+        self.seed()
+        self.add_key()
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A], 'labels': {SALES_A: 'Sari'}})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_location': True, 'review_instructions': 'Hanya tawarkan listing di kota yang diminta'}})
+        estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'})
+        self.assertEqual([batch['label'] for batch in estimate['sales_batches']], ['Company setting', 'Sales Sari'])
+        used = self.call(self.boss, '/ai/credits')['used']
+        request_id = str(uuid.uuid4())
+        run = self.start(directions='buyer', request_id=request_id)
+        batches = run['batches']
+        self.assertEqual([batch['payload']['batch_label'] for batch in batches], ['Company setting', 'Sales Sari'])
+        self.assertEqual(batches[0]['id'], run['id'])
+        self.assertEqual([batch['payload']['credits_charged'] for batch in batches], [1, 0])
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+        self.assertEqual(sum(batch['total'] for batch in batches), estimate['pairs'])
+        self.assertEqual([batch['total'] for batch in batches], [part['pairs'] for part in estimate['sales_batches']])
+        sales = batches[1]['payload']['sales_batch']
+        self.assertEqual((sales['phone'], sales['label'], sales['strict_location'], sales['strict_size']), (SALES_A, 'Sari', True, False))
+        self.assertIn('- Strict location:', sales['rules'])
+        self.assertIn('Custom AI Review prompt for this sales:\nHanya tawarkan', sales['rules'])
+        # Opening either part lists both; the run list shows both.
+        self.assertEqual([b['id'] for b in self.call(self.boss, f"/ai/review-runs/{batches[1]['id']}")['batches']], [b['id'] for b in batches])
+        self.assertEqual({r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']}, {b['id'] for b in batches})
+        self.work()
+        chats = [chat['payload']['messages'] for chat in self.fake.chats()]
+        sari = [messages for messages in chats if 'LT 105' in messages[1]['content']]
+        self.assertEqual(len(sari), 1)
+        self.assertIn('Sales strict mode', sari[0][0]['content'])
+        self.assertTrue(sari[0][0]['content'].endswith('Custom AI Review prompt for this sales:\nHanya tawarkan listing di kota yang diminta'))
+        self.assertIn('COMPANY KNOWLEDGE', sari[0][1]['content'])  # on top of the company knowledge, not instead of it
+        self.assertIn('Strict location: yes', sari[0][1]['content'])
+        for messages in chats:
+            if 'LT 105' not in messages[1]['content']:
+                self.assertNotIn('Sales strict mode', messages[0]['content'])
+                self.assertNotIn('Custom AI Review prompt', messages[0]['content'])
+        for batch in batches:
+            done = self.call(self.boss, f"/ai/review-runs/{batch['id']}")
+            self.assertEqual((done['status'], done['done'] + done['failed']), ('completed', batch['total']))
+        # The same request_id returns the same split start.
+        again = self.start(directions='buyer', request_id=request_id)
+        self.assertEqual([b['id'] for b in again['batches']], [b['id'] for b in batches])
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+
+    def test_no_sales_preference_keeps_one_review(self):
+        self.seed()
+        self.add_key()
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'})
+        self.assertNotIn('sales_batches', estimate)
+        run = self.start(directions='buyer')
+        self.assertNotIn('batches', run)
+        self.assertFalse({'batch_group', 'batch_label', 'sales_batch'} & set(run['payload']))
+        self.assertEqual(run['payload']['credits_charged'], 1)
 
     def test_alias_model_is_sent_unchanged_and_needs_a_key(self):
         self.seed()
