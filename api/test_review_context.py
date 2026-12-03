@@ -120,7 +120,11 @@ class ToleranceTests(unittest.TestCase):
         tolerance = item.for_pair('Cari rumah aang 2 M', 'Dijual rumah Royal City 2,3 M', [], {})['tolerances']
         self.assertEqual(tolerance, {'price_up_pct': 20.0, 'land_down_pct': 12.0, 'land_up_pct': 15.0, 'building_down_pct': 18.0,
                                      'building_up_pct': 18.0, 'hot_floor_pct': 80.0, 'source': 'company', 'phone': None})
-        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v6')
+        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v7')
+        # review-v7: a district or street area inside a city is not met by another district without a company distance.
+        self.assertIn('the same city alone is not enough', ai_review.SYSTEM_PROMPT)
+        self.assertIn('Never estimate distances yourself', ai_review.SYSTEM_PROMPT)
+        self.assertNotIn('Never estimate distances yourself', ai_review.SYSTEM_PROMPT_V5)
 
     def test_buyer_sales_first_then_listing_sales_and_unset_fields_follow_the_company(self):
         item = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}, self.LISTING_SALES: {'price_up_pct': 10.0, 'land_down_pct': 5.0}})
@@ -256,8 +260,8 @@ class PromptRollbackTests(unittest.TestCase):
 
     def test_default_is_review_v6(self):
         with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
-            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v6', ai_review.SYSTEM_PROMPT))
-            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v6')
+            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v7', ai_review.SYSTEM_PROMPT))
+            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v7')
 
     def test_review_v5_switch(self):
         prefs = {self.SALES: {'price_up_pct': 20.0, 'strict_location': True, 'strict_size': True, 'review_instructions': 'Exact only'}}
