@@ -972,3 +972,34 @@ class ParallelBatchTests(JevCase):
                 with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{run['id']}/export-start"))) as bundle:
                     self.assertTrue(all('/' not in name for name in bundle.namelist()))
         self.assertEqual(run['prompt_version'], 'review-v5')
+
+    def test_retry_reviews_what_a_stop_left_for_one_credit_with_the_current_key(self):
+        self.seed()
+        self.add_key()
+        self.fake.chat = lambda payload: (401, {'error': {'code': 401, 'message': 'No auth credentials found'}})
+        run = self.start()
+        self.drain()
+        stopped = self.call(self.boss, f"/ai/review-runs/{run['id']}")['start']
+        self.assertEqual((stopped['status'], stopped['done']), ('failed', 0))
+        # A new key is added after the stop and becomes the default: the retry uses it.
+        new = self.add_key(label='New key', secret=OTHER_SECRET)
+        self.call(self.admin, f"/ai/keys/{new['id']}/default", 'POST', owner=self.user)
+        self.fake.chat = default_chat
+        sent = len(self.fake.chats())
+        used = self.call(self.boss, '/ai/credits')['used']
+        self.call(self.staff, f"/ai/review-runs/{run['id']}/retry", 'POST', status=403)
+        again = self.call(self.boss, f"/ai/review-runs/{run['batches'][1]['id']}/retry", 'POST')  # any batch retries the start
+        self.assertEqual(again['start']['status'], 'queued')
+        self.assertEqual({b['key_id'] for b in again['batches']}, {new['id']})
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+        self.assertEqual((again['start']['credits_charged'], again['batches'][0]['payload']['retries']), (2, 1))
+        self.call(self.boss, f"/ai/review-runs/{run['id']}/retry", 'POST', status=409)  # still running
+        self.drain()
+        done = self.call(self.boss, f"/ai/review-runs/{run['id']}")['start']
+        self.assertEqual((done['status'], done['done'], done['failed'], done['pending']), ('completed', done['total'], 0, 0))
+        chats = self.fake.chats()[sent:]
+        self.assertTrue(chats)
+        self.assertTrue(all(chat['headers']['Authorization'] == 'Bearer ' + OTHER_SECRET for chat in chats))
+        nothing = self.call(self.boss, f"/ai/review-runs/{run['id']}/retry", 'POST', status=400)
+        self.assertIn('already has an answer', json.dumps(nothing))
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)

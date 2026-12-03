@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Chip, ProgressBar, toast } from '@heroui/react';
-import { ArrowRight, Ban, FileArchive, FileText, RefreshCw, Undo2 } from 'lucide-react';
+import { Button, Chip, Modal, ProgressBar, toast } from '@heroui/react';
+import { ArrowRight, Ban, FileArchive, FileText, RotateCcw, Undo2 } from 'lucide-react';
 import {
   Collapsible, DetailList, EmptyState, ErrorNotice, IdChip, Notice, PageHeader, Panel, ReasonList, SkeletonList, StatusBadge,
 } from '@/components/app/primitives';
@@ -51,6 +51,8 @@ export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string;
   const batches = start ? run?.batches ?? [] : [];
   const active = isActiveRun(view?.status);
   const [cancelling, setCancelling] = useState(false);
+  const [retryOpen, setRetryOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [exporting, setExporting] = useState<'' | 'grouped' | 'single'>('');
 
   // Live progress every 3 s; the (heavier) result list every 9 s and once more when the run ends.
@@ -83,6 +85,16 @@ export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string;
     const link = document.createElement('a');
     link.href = url; link.download = name; link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  async function retry() {
+    setRetrying(true);
+    try {
+      summary.setData(await api.post<JevRun>(`/ai/review-runs/${runId}/retry`));
+      setRetryOpen(false);
+      setResultsTick((value) => value + 1);
+      toast.success('AI Review started again', { description: 'The pairs without an answer are being reviewed. You can leave this page.' });
+    } catch (reason) { toast.danger(errorMessage(reason, 'The review could not be started again.')); } finally { setRetrying(false); }
   }
 
   async function exportApproved(output: 'grouped' | 'single') {
@@ -145,7 +157,9 @@ export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string;
 
       {run && view && (
         <Panel title={<span className="flex flex-wrap items-center gap-2">Progress <Chip size="sm" variant="soft" color={RUN_STATUS_COLORS[view.status]}>{RUN_STATUS_LABELS[view.status]}</Chip></span>}
-          actions={<Button isIconOnly size="sm" variant="ghost" aria-label="Refresh" onPress={() => { setTick((v) => v + 1); setResultsTick((v) => v + 1); }}><RefreshCw className="size-4" /></Button>}>
+          actions={!external && !active && view.pending + view.failed > 0 ? (
+            <Button size="sm" variant="secondary" onPress={() => setRetryOpen(true)}><RotateCcw className="size-4" aria-hidden="true" />Retry AI Review</Button>
+          ) : undefined}>
           <div className="space-y-5">
             {view.status === 'failed' && view.error && <Notice status="danger" title="The review stopped">{view.error}</Notice>}
             {!start && run.batches && run.batches.length > 1 && (  // imported External AI Review batches: each import is its own review
@@ -240,6 +254,22 @@ export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string;
           ))}
         </section>
       )}
+
+      <Modal.Backdrop isOpen={retryOpen} onOpenChange={(open) => { if (!open && !retrying) setRetryOpen(false); }}>
+        <Modal.Container size="sm">
+          <Modal.Dialog>
+            <Modal.Header><Modal.Heading>Retry AI Review?</Modal.Heading></Modal.Header>
+            <Modal.Body className="space-y-2 text-sm">
+              <p>The {view ? countLabel(view.pending + view.failed, 'pair') : 'pairs'} without an answer {start ? 'in every batch ' : ''}are sent to the AI again, with your company’s current API key.</p>
+              <p className="font-semibold">{technical ? 'Platform admin: no AI Review credit is used.' : 'This uses 1 AI Review credit.'}</p>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" isDisabled={retrying} onPress={() => setRetryOpen(false)}>Cancel</Button>
+              <Button isPending={retrying} onPress={() => void retry()}>Confirm</Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
     </div>
   );
 }
@@ -252,7 +282,9 @@ function BatchBreakdown({ batches, part, onPart, start, exporting, onExport }: {
     <div className="space-y-2">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <p className="text-sm font-semibold">Batches <span className="font-normal text-muted">· reviewed at the same time, one credit in total</span></p>
-        <p className="text-caption text-muted">{start.finished ? 'Every batch has finished: the download covers all of them.' : `The download is ready when all ${number(batches.length)} batches have finished.`}</p>
+        <p className="text-caption text-muted">{!start.finished ? `The download is ready when all ${number(batches.length)} batches have finished.`
+          : start.status === 'completed' ? 'Every batch has finished: the download covers all of them.'
+          : `${start.status === 'cancelled' ? 'Cancelled' : 'Stopped'}: the download covers what was reviewed before the stop.`}</p>
       </div>
       <ul className="divide-y divide-separator rounded-xl border border-border">
         <li>

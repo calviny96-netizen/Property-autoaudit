@@ -1469,6 +1469,49 @@ def cancel_run(run_id: uuid.UUID):
         return run_with_batches(conn, run_id)
 
 
+@router.post('/review-runs/{run_id}/retry')
+def retry_run(run_id: uuid.UUID, request: Request):
+    """Review the pairs a stopped, cancelled or finished review left unanswered (pending or failed) again, in every batch
+    of its start, without counting the pairs again. Uses the company's current default key (a key added after the stop
+    is picked up) and costs one AI Review credit, like a start (the platform admin is not charged)."""
+    user = current_user(request)
+    with connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('xm.workspace_id'), 4053))")
+        ids = start_run_ids(conn, run_id)
+        runs = conn.execute("""SELECT id,status,model,payload FROM xm.ai_review_runs
+          WHERE id=ANY(%s) AND company_id=current_setting('xm.workspace_id') FOR UPDATE""", (ids,)).fetchall()
+        if any(run['status'] in ('queued', 'running') for run in runs):
+            raise HTTPException(409, 'This review is still running.')
+        if any(run['model'] == EXTERNAL_MODEL for run in runs):
+            raise HTTPException(400, 'An External AI Review import cannot be retried here.')
+        left = conn.execute("""SELECT run_id,count(*) n FROM xm.ai_reviews WHERE run_id=ANY(%s)
+          AND company_id=current_setting('xm.workspace_id') AND status IN ('pending','failed') GROUP BY run_id""", (ids,)).fetchall()
+        if not left:
+            raise HTTPException(400, 'Every pair of this review already has an answer.')
+        charged = user['role'] != 'admin'
+        month = credit_month()
+        if charged and review_credits(conn, month)['remaining'] <= 0:
+            raise HTTPException(409, 'Your company has used this month\'s AI Review credits. They refill to '
+                                     f'{MONTHLY_CREDITS} on the 1st of next month.')
+        key_id = resolve_key_id(conn, None)
+        retry_ids = [row['run_id'] for row in left]
+        conn.execute("""UPDATE xm.ai_reviews SET status='pending',error=NULL,decision=NULL,confidence=NULL,reasons='[]',
+            evidence='{}',issues='[]',tokens_in=NULL,tokens_out=NULL,cost=NULL,cost_estimated=false,cached=false,probabilities=NULL,
+            reviewed_at=NULL WHERE run_id=ANY(%s) AND company_id=current_setting('xm.workspace_id') AND status='failed'""", (retry_ids,))
+        conn.execute("""UPDATE xm.ai_review_runs SET status='queued',error=NULL,finished_at=NULL,key_id=%s
+          WHERE id=ANY(%s) AND company_id=current_setting('xm.workspace_id')""", (key_id, retry_ids))
+        # The credit is counted on the first run of the start, next to the start's own credit.
+        conn.execute("""UPDATE xm.ai_review_runs SET payload=jsonb_set(jsonb_set(payload,'{credits_charged}',
+            to_jsonb(coalesce((payload->>'credits_charged')::int,0)+%s)),'{retries}',to_jsonb(coalesce((payload->>'retries')::int,0)+1))
+          WHERE id=%s""", (1 if charged else 0, ids[0]))
+        if charged:
+            conn.execute('''UPDATE xm.app_preferences SET ai_review_credits_used=CASE WHEN ai_review_credits_month=%s
+                THEN ai_review_credits_used+1 ELSE 1 END, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')''',
+                (month, month))
+        conn.commit()
+        return run_with_batches(conn, run_id)
+
+
 RESULT_FIELDS = '''a.id,a.position,a.direction,a.source_entity_id,a.target_entity_id,a.buyer_entity_id,a.listing_entity_id,
   a.source_public_id,a.target_public_id,a.group_key,a.group_title,a.engine_status,a.engine_score,a.engine_explanation,
   a.buyer_text,a.listing_text,a.status,a.cached,a.decision,a.confidence,a.reasons,a.evidence,a.issues,a.tokens_in,a.tokens_out,
@@ -1887,6 +1930,9 @@ def process_run_chunk(run_id, chunk=CHUNK):
         run = conn.execute('SELECT * FROM xm.ai_review_runs WHERE id=%s AND company_id=%s', (run_id, workspace_id())).fetchone()
         if not run or run['status'] not in ('queued', 'running'):
             return
+        if _start_of(run):  # active again after a stop: the start was retried, so its requests are sent again
+            with _STOPPED_LOCK:
+                _STOPPED_STARTS.discard(_start_of(run))
         items = conn.execute('''SELECT id,direction,input_hash,buyer_text,listing_text,hints FROM xm.ai_reviews
           WHERE run_id=%s AND status='pending' ORDER BY position LIMIT %s''', (run_id, chunk)).fetchall()
         if not items:
