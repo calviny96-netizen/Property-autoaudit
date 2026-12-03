@@ -13,6 +13,12 @@ Command line (run from the api folder)::
     python matching_equivalence.py --company <id> --scenario full-vs-full
     python matching_equivalence.py --company <id> --scenario replay --since 2026-12-02T03:00:00+00:00 --candidate fast
     python matching_equivalence.py --company <id> --scenario replay --since last-import --candidate incremental
+
+``--candidate incremental`` (or ``shadow``) replays the last upload(s) through the incremental matcher: baseline = a full run
+(flag on, no state yet, so it runs full and records its state and hits), the hidden documents come back, candidate = an
+import-source run with the flag on (incremental when allowed; the summary says which fallback it took otherwise), then a
+full run as the reference. The state tables are created inside the rolled-back transaction when the database lacks them.
+On company ``xm`` (Konig, 80k pairs) the legacy matcher is refused and every full run is forced to ``XM_MATCHING_FAST=1``.
 """
 import argparse
 import json
@@ -35,17 +41,21 @@ from tenant import workspace_id, workspace_scope
 # Flags the matcher variants are switched with. Each run sets exactly the flags it is given and unsets the others,
 # so a run never inherits a flag from the shell.
 FLAGS = ('XM_MATCHING_FAST', 'XM_INCREMENTAL_MATCHING')
-CANDIDATES = {'legacy': {}, 'fast': {'XM_MATCHING_FAST': '1'}, 'incremental': {'XM_INCREMENTAL_MATCHING': 'on'}}
+CANDIDATES = {'legacy': {}, 'fast': {'XM_MATCHING_FAST': '1'}, 'incremental': {'XM_INCREMENTAL_MATCHING': 'on'},
+              'shadow': {'XM_INCREMENTAL_MATCHING': 'shadow'}}
 # The incremental candidate needs the state (and recorded Qdrant hits) of a first full run; with the flag on and no
 # state yet, that first run is a full one. The other candidates start from the legacy engine.
-BASELINES = {'legacy': {}, 'fast': {}, 'incremental': {'XM_INCREMENTAL_MATCHING': 'on'}}
+BASELINES = {'legacy': {}, 'fast': {}, 'incremental': {'XM_INCREMENTAL_MATCHING': 'on'}, 'shadow': {'XM_INCREMENTAL_MATCHING': 'shadow'}}
+STATE_CANDIDATES = ('incremental', 'shadow')
+# Companies the legacy matcher must never run on: it holds every listing row at once and takes the 5 GB Colima VM down.
+LEGACY_REFUSED = ('xm',)
 # xm.matches columns compared; id, created_at and updated_at are new on every run, so they never take part.
 MATCH_FIELDS = ('score', 'location_score', 'land_score', 'building_score', 'price_score', 'semantic_score',
                 'explanation', 'status')
 GROUP_FIELDS = ('score', 'status')
 # Modules that must keep the real ``db.connect`` (they never take part in a matching run).
 KEEP_REAL_CONNECT = ('db', 'psycopg', '__main__', 'matching_equivalence')
-AUDIT_TYPES = ('incremental_shadow', 'matching_completed')
+AUDIT_TYPES = ('incremental_shadow', 'incremental_run', 'matching_completed')
 
 
 # -- snapshots and comparison ----------------------------------------------------------------------------------
@@ -379,6 +389,7 @@ class Session:
     def run(self, name, env=None, *, source='recompute', limit_per_request=None, matching_mode=None, groups=False):
         """One ``recompute_matches`` with ``env`` as the matching flags; returns the run's rows and timings."""
         import matcher
+        env, forced = self._guard_legacy(name, env)
         after = self.conn.execute('SELECT coalesce(max(id),0) AS id FROM xm.audit_events').fetchone()['id']
         asked = self.tally.snapshot()
         started = time.perf_counter()
@@ -395,11 +406,36 @@ class Session:
             '''SELECT event_type, details FROM xm.audit_events WHERE company_id=%s AND id>%s AND event_type=ANY(%s)
                ORDER BY id''', (self.company_id, after, list(AUDIT_TYPES))).fetchall()]
         peak = self._peak_rss_mb()
-        return {'name': name, 'env': dict(env or {}), 'source': source, 'inserted': inserted, 'rows': rows,
+        return {'name': name, 'env': dict(env or {}), 'forced_fast': forced, 'source': source, 'inserted': inserted, 'rows': rows,
                 'groups': group_rows(self.conn, self.company_id) if groups else None, 'seconds': round(seconds, 2),
                 'peak_rss_mb': peak, 'audit': audit,
                 'qdrant': {key: value - asked[key] for key, value in self.tally.snapshot().items()},
                 'qdrant_last_error': self.tally.last_error}
+
+    def _guard_legacy(self, name, env):
+        """(env, forced): on a company the legacy matcher must not run on, a run that would be legacy gets XM_MATCHING_FAST=1
+        (the fast path stores the same rows); asking for the legacy one explicitly is an error."""
+        env = dict(env or {})
+        if self.company_id not in LEGACY_REFUSED:
+            return env, False
+        fast = env.get('XM_MATCHING_FAST', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        if env.get('XM_INCREMENTAL_MATCHING', '').strip().lower() in ('shadow', 'on') or fast:
+            return env, False
+        if 'XM_MATCHING_FAST' in env:
+            raise ValueError(f'run {name!r}: the legacy matcher is refused on company {self.company_id!r} (it runs out of memory)')
+        env['XM_MATCHING_FAST'] = '1'
+        return env, True
+
+    # -- the state of the incremental matcher ---------------------------------------------------------------------
+    def ensure_state_tables(self):
+        """Create xm.matching_state / xm.matching_hits inside this (rolled back) transaction when the database lacks them."""
+        import matching_incremental
+        self.conn.execute(matching_incremental.state_ddl())
+
+    def reset_state(self):
+        """Forget the recorded state of the company (inside the session), so the next flag-on run is a full one."""
+        self.conn.execute('DELETE FROM xm.matching_hits WHERE company_id=%s', (self.company_id,))
+        self.conn.execute('DELETE FROM xm.matching_state WHERE company_id=%s', (self.company_id,))
 
     @staticmethod
     def _peak_rss_mb():
@@ -437,9 +473,21 @@ class Session:
 
 # -- scenarios --------------------------------------------------------------------------------------------------
 
+def _path(run):
+    """{'path': 'full'|'incremental', 'reason': why it was full} of a run made with the flag on or shadow, from its audit row."""
+    for event in run['audit']:
+        if event['event_type'] == 'incremental_run':
+            return {key: event.get(key) for key in ('path', 'reason')}
+    return {}
+
+
 def _summary(run):
-    return {key: run[key] for key in ('name', 'env', 'source', 'inserted', 'seconds', 'peak_rss_mb', 'audit', 'qdrant')} | {
+    summary = {key: run[key] for key in ('name', 'env', 'source', 'inserted', 'seconds', 'peak_rss_mb', 'audit', 'qdrant')} | {
         'rows': len(run['rows'])}
+    if run.get('forced_fast'):
+        summary['forced_fast'] = True
+    summary.update(_path(run))
+    return summary
 
 
 def _qdrant_warnings(runs) -> list:
@@ -470,6 +518,8 @@ def full_vs_full(company_id, *, qdrant='real', groups=False, examples=5, env=Non
     """Two full runs in the same transaction. On a static database they must be identical."""
     def go(active):
         active.refresh_qdrant()
+        if (env or {}).get('XM_INCREMENTAL_MATCHING', '').strip().lower() in ('shadow', 'on'):
+            active.ensure_state_tables()
         kwargs = dict(source=source, limit_per_request=limit_per_request, matching_mode=matching_mode, groups=groups)
         first = active.run('full_1', env, **kwargs)
         second = active.run('full_2', env, **kwargs)
@@ -496,6 +546,8 @@ def replay(company_id, *, since=None, candidate='incremental', qdrant='real', gr
     unknown = set(runs) - {'baseline', 'candidate', 'full'}
     if unknown or candidate not in CANDIDATES:
         raise ValueError(f'unknown runs {sorted(unknown)} or candidate {candidate!r}')
+    if candidate == 'legacy' and company_id in LEGACY_REFUSED:
+        raise ValueError(f'the legacy matcher is refused on company {company_id!r}: it runs out of memory (use --candidate fast)')
 
     def go(active):
         moment = since
@@ -510,6 +562,9 @@ def replay(company_id, *, since=None, candidate='incremental', qdrant='real', gr
         active.refresh_qdrant()  # real Qdrant keeps its points while documents are hidden
         kwargs = dict(limit_per_request=limit_per_request, matching_mode=matching_mode, groups=groups)
         done = {}
+        if candidate in STATE_CANDIDATES:
+            active.ensure_state_tables()
+            active.reset_state()   # the baseline must be a full run that records the state the candidate starts from
         hidden = active.hide_since(moment)
         if 'baseline' in runs:
             done['baseline'] = active.run('baseline', {**BASELINES[candidate], **(baseline_env or {})}, source='import', **kwargs)
@@ -517,7 +572,7 @@ def replay(company_id, *, since=None, candidate='incremental', qdrant='real', gr
         if 'candidate' in runs:
             done['candidate'] = active.run('candidate', {**CANDIDATES[candidate], **(candidate_env or {})}, source='import', **kwargs)
         if 'full' in runs:
-            done['full'] = active.run('full', {}, source='recompute', **kwargs)
+            done['full'] = active.run('full', dict(baseline_env or {}), source='recompute', **kwargs)
         comparisons = {}
         if 'candidate' in done and 'full' in done:
             comparisons['candidate_vs_full'] = _compare_runs(done['full'], done['candidate'], examples)
@@ -529,6 +584,8 @@ def replay(company_id, *, since=None, candidate='incremental', qdrant='real', gr
                   'runs': [_summary(done[name]) for name in ('baseline', 'candidate', 'full') if name in done],
                   'comparisons': comparisons, 'equal': comparisons['candidate_vs_full']['equal'] if 'candidate_vs_full' in comparisons else None,
                   'qdrant_errors': sum(run['qdrant']['errors'] for run in done.values()), 'warnings': _qdrant_warnings(done.values())}
+        if 'candidate' in done:
+            result['candidate_path'] = _path(done['candidate'])
         if not hidden:
             result['warning'] = 'No document was created after --since: nothing was replayed. Use --since last-import.'
         return result
@@ -568,6 +625,7 @@ def main(argv=None) -> int:
     parser.add_argument('--groups', action='store_true', help='also compare xm.group_matches')
     parser.add_argument('--examples', type=int, default=5)
     parser.add_argument('--env', action='append', metavar='NAME=VALUE', help='extra environment for every run of full-vs-full / the candidate of replay')
+    parser.add_argument('--env-all', action='append', metavar='NAME=VALUE', help='replay: extra environment for the baseline and the full run as well')
     parser.add_argument('--limit-per-request', type=int)
     parser.add_argument('--matching-mode', choices=('company', 'sales'))
     args = parser.parse_args(argv)
@@ -577,7 +635,8 @@ def main(argv=None) -> int:
     if args.scenario == 'full-vs-full':
         summary = full_vs_full(args.company, env=extra, **common)
     else:
-        summary = replay(args.company, since=args.since, candidate=args.candidate, candidate_env=extra,
+        summary = replay(args.company, since=args.since, candidate=args.candidate, candidate_env={**_parse_env(args.env_all), **extra},
+                         baseline_env=_parse_env(args.env_all),
                          runs=tuple(part.strip() for part in args.runs.split(',') if part.strip()), **common)
     print(json.dumps(summary, indent=2, default=str))
     for warning in summary['warnings']:

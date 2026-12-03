@@ -213,3 +213,53 @@ perbaikan parser di-rollback dengan revert commit-nya.
 
 Konflik yang diperkirakan saat merge: `api/schema.sql` (tabel matching baru vs kolom baru di `tracked_sales`) dan
 mungkin `api/workspace_cache.py`.
+
+## 9. Hasil implementasi langkah 3 dan 5 (branch `perf/phase1-incr`)
+
+Kode: `api/matching_incremental.py` (baru), pengait kecil di `api/matcher.py` dan `api/worker.py`, DDL di
+`api/schema.sql` (antara penanda `-- matching-state:begin` dan `-- matching-state:end`), alat uji di
+`api/matching_equivalence.py`, tes di `api/test_matching_incremental.py`.
+
+### Flag
+
+| Flag | Nilai | Default | Arti |
+|---|---|---|---|
+| `XM_INCREMENTAL_MATCHING` | `off`, `shadow`, `on` | `off` | Dibaca setiap panggilan. Nilai lain dianggap `off`. |
+| `XM_INCREMENTAL_MAX_DIRTY` | 0..1 | `0.20` | Batas bagian buyer atau listing yang kotor (diambil yang terbesar). |
+
+`off` memakai badan fungsi lama persis (legacy, atau fast kalau `XM_MATCHING_FAST=1`), SQL dan baris yang sama, dan
+tidak menulis apa pun ke tabel baru. `shadow` dan `on` membuat hitung penuh memakai jalur fast dan mencatat state
+serta hit Qdrant per buyer canonical per kategori (urutan kategori run itu). Buyer yang panggilan Qdrant-nya gagal
+dicatat `failed` dan dihitung live pada run berikutnya.
+
+### Aturan fallback ke hitung penuh (alasan tercatat di audit `incremental_run`)
+
+1. `source` bukan `import` (`source_not_import`), atau `limit_per_request` dipakai (`limit_per_request`).
+2. Tabel state belum ada (`tables_missing`) atau belum ada baris state (`no_state`).
+3. Fingerprint beda (`fingerprint:<bagian>`). Bagian: `format`, `settings` (tanpa `updated_at`), `matching_mode`
+   (mode efektif dari scope), `scope`, `search_terms`, `analysis_from`, `watchlist`, `location`, `glossary`,
+   `reprocess_pending`, `code` (hash file matcher dan turunannya).
+4. Digest keanggotaan dokumen (`created_at <= watermark`) beda dari yang tercatat (`membership_changed`). Digest
+   memakai hash seluruh baris dokumen (minus `entity_id`, `qdrant_point_id`), karena `updated_at` tidak selalu naik.
+   Approve satu dan reject satu dengan jumlah sama tertangkap.
+5. Digest baris `group_matches` beda dari yang tercatat (`matches_changed`): ada run lain atau edit yang menulis
+   ulang baris.
+6. Tidak ada hit tercatat (`no_hits`), atau grup kotor > 20% (`dirty_over_limit`).
+7. Error di fase hitung sebelum tulis pertama (`incremental_error: ...`): savepoint dibatalkan, hitung penuh jalan.
+
+Watermark adalah `max(created_at)` dokumen yang ikut run, bukan `now()`.
+
+### Penyimpangan yang terdokumentasi
+
+Titik baru yang menggeser hit lama dari top-50 seorang buyer bersih membuat skor semantic pasangan bersih lama itu
+basi sampai hitung penuh berikutnya (malam). Selain itu hasil inkremental identik dengan hitung penuh.
+
+### Langkah 5: mekanisme hitung penuh malam
+
+Lane 0 worker, saat tidak ada job, memanggil `nightly_tick()` paling cepat tiap 300 detik. Hanya aktif kalau
+`XM_INCREMENTAL_MATCHING=on` dan jam sekarang 01:00-05:00 Asia/Jakarta. Perusahaan "jatuh tempo" kalau
+`last_incremental_at > last_full_at`, `nightly_attempt_at` lebih lama dari awal malam ini, dan tidak ada job import
+atau maintenance yang `queued` atau `processing`. Worker mengambil lease perusahaan (`try_lease`), menandai
+`nightly_attempt_at` (jadi tidak dobel dan tidak diulang kalau gagal), lalu memanggil `recompute_matches` penuh
+tanpa reindex (`source='recompute'`, yang selalu hitung penuh dan mencatat state baru). Error ditangkap dan lease
+dilepas di `finally`.

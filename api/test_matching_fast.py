@@ -204,11 +204,11 @@ class EquivalenceTests(FastMatchingCase):
     def test_flag_off_runs_the_legacy_body(self):
         with patch.object(matcher, '_recompute_matches_legacy', return_value=7) as legacy, \
                 patch.object(matcher, '_recompute_matches_fast', return_value=9) as fast:
-            with patch.dict('os.environ', {'XM_MATCHING_FAST': ''}):
+            with patch.dict('os.environ', {'XM_MATCHING_FAST': '', 'XM_INCREMENTAL_MATCHING': 'off'}):
                 self.assertEqual(matcher.recompute_matches(self.company_id), 7)
-            with patch.dict('os.environ', {'XM_MATCHING_FAST': '0'}):
+            with patch.dict('os.environ', {'XM_MATCHING_FAST': '0', 'XM_INCREMENTAL_MATCHING': 'off'}):
                 self.assertEqual(matcher.recompute_matches(self.company_id), 7)
-            with patch.dict('os.environ', {'XM_MATCHING_FAST': '1'}):
+            with patch.dict('os.environ', {'XM_MATCHING_FAST': '1', 'XM_INCREMENTAL_MATCHING': 'off'}):
                 self.assertEqual(matcher.recompute_matches(self.company_id), 9)
         self.assertEqual((legacy.call_count, fast.call_count), (2, 1))
 
