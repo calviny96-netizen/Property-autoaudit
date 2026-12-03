@@ -348,6 +348,8 @@ def process_nightly(now=None) -> bool:
                 print(f'Nightly full recompute of {company_id}: {matches} matches.', flush=True)
             except Exception as exc:
                 print(f'Nightly full recompute of {company_id} failed: {exc}', flush=True)
+            # Outside the exception handler (its traceback can retain the run's data), as after an import.
+            release_unused_memory()
             return True
         finally:
             lease.release()

@@ -234,11 +234,14 @@ dicatat `failed` dan dihitung live pada run berikutnya.
 
 ### Aturan fallback ke hitung penuh (alasan tercatat di audit `incremental_run`)
 
-1. `source` bukan `import` (`source_not_import`), atau `limit_per_request` dipakai (`limit_per_request`).
+1. `source` bukan `import` (`source_not_import`), atau `limit_per_request` dipakai (`limit_per_request`). Hitung penuh
+   dengan `limit_per_request` tidak mencatat state dan hit, dan menghapus state yang ada (barisnya terpotong, jadi
+   bukan dasar untuk run inkremental).
 2. Tabel state belum ada (`tables_missing`) atau belum ada baris state (`no_state`).
 3. Fingerprint beda (`fingerprint:<bagian>`). Bagian: `format`, `settings` (tanpa `updated_at`), `matching_mode`
    (mode efektif dari scope), `scope`, `search_terms`, `analysis_from`, `watchlist`, `location`, `glossary`,
-   `reprocess_pending`, `code` (hash file matcher dan turunannya).
+   `reprocess_pending`, `code` (hash file matcher dan turunannya, termasuk `qdrant.py`, `reindex.py`, `entities.py`,
+   `stock.py`).
 4. Digest keanggotaan dokumen (`created_at <= watermark`) beda dari yang tercatat (`membership_changed`). Digest
    memakai hash seluruh baris dokumen (minus `entity_id`, `qdrant_point_id`), karena `updated_at` tidak selalu naik.
    Approve satu dan reject satu dengan jumlah sama tertangkap.
@@ -247,12 +250,25 @@ dicatat `failed` dan dihitung live pada run berikutnya.
 6. Tidak ada hit tercatat (`no_hits`), atau grup kotor > 20% (`dirty_over_limit`).
 7. Error di fase hitung sebelum tulis pertama (`incremental_error: ...`): savepoint dibatalkan, hitung penuh jalan.
 
-Watermark adalah `max(created_at)` dokumen yang ikut run, bukan `now()`.
+Watermark adalah `max(created_at)` seluruh dokumen perusahaan pada awal run, bukan `now()`. Digest dan watermark
+diambil SEBELUM universe dibaca (transaksi READ COMMITTED dan edit dokumen tidak mengambil lock perusahaan). Edit
+yang commit selama run (misalnya approve review item) jadi membuat digest run berikutnya beda
+(`membership_changed`, hitung penuh), bukan dianggap sudah ikut dihitung. Dokumen yang dibuat setelah watermark
+tetap kotor di run berikutnya.
 
 ### Penyimpangan yang terdokumentasi
 
-Titik baru yang menggeser hit lama dari top-50 seorang buyer bersih membuat skor semantic pasangan bersih lama itu
-basi sampai hitung penuh berikutnya (malam). Selain itu hasil inkremental identik dengan hitung penuh.
+Titik baru yang menggeser hit lama dari top-50 seorang buyer bersih membuat pasangan bersih lama itu menyimpan skor
+semantic lamanya sampai hitung penuh berikutnya (hitung penuh memberi 50 default). Efeknya bukan hanya
+`semantic_score`: `score` total dan `group_matches` ikut bergeser, dan di dekat batas 55/60/79 status atau
+keberadaan baris secara prinsip bisa ikut berubah (di tes tidak ada baris yang muncul atau hilang). Menghitung ulang
+setiap buyer yang tergeser secara live akan membuat sebagian besar buyer perusahaan besar kotor (satu titik baru
+masuk top-50 sekitar 50 / jumlah listing di kategori itu dari buyer), jadi bukan itu jalannya. Penangkalnya: `shadow`
+mengukur selisihnya dan hitung penuh malam menghapusnya.
+
+Seri di batas top-50: titik baru yang skornya dalam 1e-6 dari hit ke-50 (atau dari hit yang akan terdorong keluar)
+tidak ditebak (Qdrant memecah seri sembarang dan skor lokal float64 beda dari float32 Qdrant). Buyer itu ikut R1 dan
+dihitung dengan Qdrant live (`tie_buyers` di audit).
 
 ### Langkah 5: mekanisme hitung penuh malam
 

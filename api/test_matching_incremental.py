@@ -18,6 +18,7 @@ import equivalence_scenario as kit
 import matching_equivalence as eq
 import matching_incremental as incremental
 import matcher
+import progress
 import worker
 from analysis_window import WIB
 from db import connect
@@ -68,7 +69,9 @@ class PathsMixin:
         second-upload documents that come back (default all); ``prepare`` runs before the baseline.
 
         ``grows``: Qdrant learns the new documents with the upload, as in production (the stub is refreshed after the hiding
-        and again after the documents come back). Otherwise Qdrant holds them all along, as in a replay on real data."""
+        and again after the documents come back). Otherwise Qdrant holds them all along, as in a replay on real data.
+
+        ``limit``: ``limit_per_request`` of the baseline run."""
         with eq.Session(self.company_id, qdrant) as session:
             session.ensure_state_tables()
             session.reset_state()
@@ -79,7 +82,7 @@ class PathsMixin:
                 session.refresh_qdrant()
             if prepare:
                 prepare(session)
-            base = session.run('baseline', ON, source='import', groups=True)
+            base = session.run('baseline', ON, source='import', groups=True, limit_per_request=limit)
             if after_baseline:
                 after_baseline(session)
             session.restore(hidden if restore is None else self.uuids(*restore))
@@ -451,6 +454,30 @@ class ShadowTests(IncrementalCase):
         self.assertIn('no_such_table', outcome.shadow['error'])
 
 
+    def test_a_failure_after_the_comparison_savepoint_never_fails_the_job(self):
+        """A bug in the comparison (after the incremental computation) used to hit a savepoint that was already released:
+        the rollback to it aborted the official transaction."""
+        real, calls = eq.compare, []
+
+        def broken_once(*args, **kwargs):
+            if not calls:
+                calls.append(1)
+                raise RuntimeError('compare bug')
+            return real(*args, **kwargs)
+        with patch.object(eq, 'compare', broken_once), redirect_stdout(io.StringIO()):
+            outcome = self.shadow()
+        self.assertIn('compare bug', outcome.shadow['error'])
+
+    def test_a_failed_snapshot_of_the_stored_rows_never_fails_the_job(self):
+        """The failure comes before the shadow's savepoint exists: there is nothing to roll back to."""
+        def fail_sql(conn, company_id):
+            conn.execute('SELECT * FROM xm.no_such_table')
+        with patch.object(incremental, 'snapshot_rows', fail_sql), redirect_stdout(io.StringIO()):
+            outcome = self.shadow()
+        self.assertIn('no_such_table', outcome.shadow['error'])
+        self.assertEqual(outcome.effects['state']['mode'], 'shadow')      # the state is recorded: the transaction was never aborted
+
+
 class LazyStub(eq.QdrantStub):
     """The stub takes its snapshot at the first query (the matching of an import, after its documents are stored)."""
 
@@ -798,3 +825,137 @@ class HarnessTests(IncrementalCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RaceTests(IncrementalCase):
+    """The state a run records must never claim more than the run matched."""
+
+    def test_a_document_approved_while_a_run_is_matching_is_seen_by_the_next_run(self):
+        """READ COMMITTED: the edit commits after the run read its documents. A digest taken after the run would absorb it."""
+        listing = uuid.UUID(self.ids['listing_external_2'])
+        real, fired = eq.QdrantStub.query, []
+
+        def prepare(session):
+            session.conn.execute("UPDATE xm.documents SET review_status='review' WHERE id=%s", (listing,))
+
+        def approve_on_first_query(stub, *args, **kwargs):
+            if not fired:
+                fired.append(1)
+                stub.conn.execute("UPDATE xm.documents SET review_status='auto' WHERE id=%s", (listing,))
+            return real(stub, *args, **kwargs)
+        with patch.object(eq.QdrantStub, 'query', approve_on_first_query), patch.dict(os.environ, {'XM_MATCHING_QDRANT_THREADS': '1'}):
+            outcome = self.compare_paths(restore=['buyer_new'], prepare=prepare)
+        self.assertTrue(fired, 'the edit never ran')
+        self.assertFull(outcome, 'membership_changed')
+        self.assertSame(outcome)
+        self.assertNotEqual(eq.compare(outcome.base['rows'], outcome.full['rows'])['equal'], True)
+
+
+class LimitedRunTests(IncrementalCase):
+    def test_a_full_run_with_a_limit_records_no_state_and_drops_the_old_one(self):
+        seen = {}
+
+        def after_baseline(session):
+            seen['state'] = session.conn.execute('SELECT count(*) AS n FROM xm.matching_state WHERE company_id=%s', (self.company_id,)).fetchone()['n']
+            seen['hits'] = session.conn.execute('SELECT count(*) AS n FROM xm.matching_hits WHERE company_id=%s', (self.company_id,)).fetchone()['n']
+        outcome = self.compare_paths(limit=1, after_baseline=after_baseline)
+        self.assertEqual(seen, {'state': 0, 'hits': 0})
+        self.assertFull(outcome, 'no_state')       # not an incremental run on top of the truncated rows
+        self.assertSame(outcome)
+
+    def test_a_limited_run_removes_the_state_an_unlimited_one_left(self):
+        with eq.Session(self.company_id, 'stub') as session:
+            session.ensure_state_tables()
+            session.reset_state()
+            session.refresh_qdrant()
+            session.run('first', ON, source='import')
+            count = 'SELECT count(*) AS n FROM xm.matching_state WHERE company_id=%s'
+            self.assertEqual(session.conn.execute(count, (self.company_id,)).fetchone()['n'], 1)
+            session.run('limited', ON, source='recompute', limit_per_request=1)
+            self.assertEqual(session.conn.execute(count, (self.company_id,)).fetchone()['n'], 0)
+            hits = session.conn.execute('SELECT count(*) AS n FROM xm.matching_hits WHERE company_id=%s', (self.company_id,)).fetchone()['n']
+            self.assertEqual(hits, 0)
+
+
+class TieTests(unittest.TestCase):
+    """A new point that ties the cut of a full top 50 is not guessed: the buyer is matched against live Qdrant."""
+    LAST = 0.9 - 49 * 0.01
+
+    def adjuster(self, *scores):
+        points = [incremental.NewPoint(f'new{n}', frozenset(['house']), 'sale', [score, 0.0]) for n, score in enumerate(scores)]
+        return incremental.HitsAdjuster(points)
+
+    def check(self, *scores):
+        recorded = [('house', [(f'old{i}', 0.9 - i * 0.01) for i in range(50)])]
+        request = {'normalized_text': 'rumah surabaya', 'transaction_type': 'sale', 'categories': ['house']}
+        with patch.object(incremental, 'embed', lambda text: [1.0, 0.0]):
+            return self.adjuster(*scores).check(request, recorded)
+
+    def test_a_point_equal_to_the_last_hit_is_a_tie(self):
+        for score in (self.LAST, self.LAST + 1e-8, self.LAST - 1e-8):
+            with self.subTest(score=score):
+                self.assertTrue(self.check(score)[2])
+
+    def test_a_point_clearly_above_or_below_the_cut_is_not(self):
+        hits, changed, tie = self.check(self.LAST + 0.05)
+        self.assertEqual((changed, tie), (True, False))
+        self.assertEqual(len(hits[0][1]), 50)
+        self.assertEqual(self.check(self.LAST - 0.05)[1:], (False, False))
+
+    def test_two_new_points_that_tie_at_the_cut_are_a_tie(self):
+        recorded = [('house', [(f'old{i}', 0.9 - i * 0.001) for i in range(49)])]   # 49 hits: one slot is free
+        request = {'normalized_text': 'rumah surabaya', 'transaction_type': 'sale', 'categories': ['house']}
+        with patch.object(incremental, 'embed', lambda text: [1.0, 0.0]):
+            self.assertTrue(self.adjuster(0.3, 0.3).check(request, recorded)[2])       # slot 50 and 51 are equal
+            self.assertFalse(self.adjuster(0.3, 0.2).check(request, recorded)[2])      # the better one fits, the other is far below
+
+    def test_a_short_list_has_no_cut(self):
+        recorded = [('house', [('old', 0.5)])]
+        request = {'normalized_text': 'rumah surabaya', 'transaction_type': 'sale', 'categories': ['house']}
+        with patch.object(incremental, 'embed', lambda text: [1.0, 0.0]):
+            self.assertEqual(self.adjuster(0.5).check(request, recorded)[1:], (True, False))
+
+    def test_a_clean_buyer_with_a_tie_is_recomputed_live_and_reported_dirty(self):
+        from types import SimpleNamespace
+        requests = [{'id': 'b1', 'normalized_text': 'x', 'transaction_type': 'sale'},
+                    {'id': 'b2', 'normalized_text': 'x', 'transaction_type': 'sale'}]
+        tied = incremental.Recorded(hits=[('house', [(f'old{i}', 0.9 - i * 0.01) for i in range(50)])])
+        safe = incremental.Recorded(hits=[('house', [(f'old{i}', 0.99 - i * 0.001) for i in range(50)])])    # the cut is far above the point
+        prep = SimpleNamespace(requests=requests, listings=[], ctx=None, index=None, location_index=None)
+        asked = []
+
+        def live(rows):
+            asked.append([row['id'] for row in rows])
+            return iter(['live'] * len(rows))
+        point = incremental.NewPoint('new', frozenset(['house']), 'sale', [self.LAST, 0.0])
+        with patch.object(incremental, 'embed', lambda text: [1.0, 0.0]), patch.object(matcher, 'match_request', lambda *a: []), \
+                patch.object(matcher, 'rank_candidates', lambda candidates, limit: []):
+            result = incremental.compute_incremental(prep, {'b1': tied, 'b2': safe}, [point], set(), set(), live, progress.NoProgress())
+        self.assertEqual(asked, [['b1']])
+        self.assertEqual(result.dirty_buyers, {'b1'})
+        self.assertEqual(result.hits, {'b1': 'live'})
+        self.assertEqual((result.stats['tie_buyers'], result.stats['hits_adjusted']), (1, 0))
+
+
+class InputsGuardTests(unittest.TestCase):
+    def test_every_table_the_matching_code_reads_is_covered_by_the_state(self):
+        """The fingerprint hashes app_preferences, match_settings, glossary, location_indexes and tracked_sales, the digest
+        hashes documents, and matches has its own digest. A matching module that reads another table adds an input
+        the incremental run does not watch: add it to ``compute_fingerprint`` or the digest, then to this list."""
+        import re
+        from pathlib import Path
+        covered = {'app_preferences', 'match_settings', 'glossary', 'location_indexes', 'tracked_sales', 'documents', 'matches',
+                   'raw_messages',           # joined for the message date (the window is in the fingerprint) and its text
+                   'audit_events', 'maintenance_jobs',      # written / read for bookkeeping, not an input of a pair
+                   'matching_state', 'matching_hits', 'workspace_id'}
+        folder = Path(incremental.__file__).parent
+        found = {}
+        for name in ('matcher.py', 'matching_rules.py', 'matching_scope.py', 'location_index.py', 'analysis_window.py', 'search_terms.py',
+                     'matching_incremental.py'):
+            for table in set(re.findall(r'\bxm\.([a-z_]+)', (folder / name).read_text(encoding='utf-8'))):
+                found.setdefault(table, []).append(name)
+        self.assertEqual({table: files for table, files in found.items() if table not in covered}, {})
+
+    def test_the_code_hash_covers_what_a_qdrant_point_is(self):
+        for name in ('qdrant.py', 'reindex.py', 'entities.py'):
+            self.assertIn(name, incremental.CODE_FILES)

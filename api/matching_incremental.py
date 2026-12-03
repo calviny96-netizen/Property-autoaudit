@@ -34,12 +34,22 @@ any copy in scope) with a document created after the watermark. That covers a ne
 * R1  dirty (and failed, and unrecorded) buyers against every listing: the per-buyer code of a full run, live Qdrant.
 * R2  clean buyers against the dirty listings only: the same code with an index of the dirty listings, Qdrant replaced by
       the recorded hits (mapped to today's canonical ids, same category order) plus, for each new listing document that
-      Qdrant would hold, the cosine computed here and inserted in the recorded top 50 when it qualifies.
+      Qdrant would hold, the cosine computed here and inserted in the recorded top 50 when it qualifies. A clean buyer
+      for whom a new point lands within 1e-6 of the cut of a full top 50 (a tie Qdrant breaks arbitrarily) is not guessed:
+      it joins R1 and is matched against live Qdrant.
 * R3  clean buyer against clean listing: the stored row stays.
 
 The one documented difference from a full run at the same Qdrant state: a new point that displaces a hit out of an old
-buyer's top 50 changes the semantic score of that old clean pair only after the next full run (``shadow`` measures it,
-the nightly full run of the worker removes it).
+buyer's top 50 leaves that old clean pair with the semantic score it had until the next full run (a full run would give it
+the default 50). That moves the stored ``semantic_score``, the total ``score`` (hence ``group_matches``) and, near the
+55/60/79 boundaries, in principle the status or the existence of the row; rows are never added or lost by it in the tests.
+Recomputing every displaced buyer live would dirty most buyers of a big company (a new point enters the top 50 of about
+50 / (listings in the category) of them per point), which is what the incremental run avoids. ``shadow`` measures the effect
+and the nightly full run of the worker removes it.
+
+Concurrency: the digest and the watermark are taken before the universe is read (``_digest_before_load``), so a document
+edited by anyone, at any time during the run, makes the next run's digest differ instead of being recorded as matched.
+A run with ``limit_per_request`` stores truncated rows: it records no state and deletes the one that was there.
 """
 import hashlib
 import json
@@ -64,7 +74,11 @@ DEFAULT_MAX_DIRTY = 0.20
 LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended(current_setting('xm.workspace_id'), 9042026))"
 # Files whose change can change what a pair scores: a deploy of any of them makes the next run full.
 CODE_FILES = ('matcher.py', 'matching_incremental.py', 'matching_rules.py', 'location_index.py', 'embedding.py',
-              'matching_scope.py', 'parser.py', 'locations.py', 'location_data.py', 'analysis_window.py', 'search_terms.py')
+              'matching_scope.py', 'parser.py', 'locations.py', 'location_data.py', 'analysis_window.py', 'search_terms.py',
+              # what a Qdrant point is and how a query reads it (HitsAdjuster mirrors both), how documents are grouped
+              'qdrant.py', 'reindex.py', 'entities.py', 'stock.py')
+# Two scores closer than this are a tie: Qdrant stores float32, the new points are scored here in float64.
+TIE_EPSILON = 1e-6
 _dot = getattr(math, 'sumprod', None) or (lambda left, right: sum(map(operator.mul, left, right)))
 
 
@@ -211,12 +225,18 @@ def _canonical_json(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
+def _explanation_key(value) -> str:
+    """The explanation of a row for the shadow comparison: a hash of its canonical JSON. Two snapshots of the whole company
+    are held at once, and the explanations (about 470 characters a row) are most of their size; equal text, equal hash."""
+    return hashlib.sha256(_canonical_json(value).encode('utf-8')).hexdigest()[:24]
+
+
 def candidate_fields(candidate) -> dict:
     """The compared fields of one candidate as ``matching_equivalence.match_rows`` reads them back from the table."""
     score, _listing, loc, land, building, price, semantic, explanation, status = candidate
     return {'score': round(score, 2), 'location_score': round(loc, 2), 'land_score': round(land, 2),
             'building_score': round(building, 2), 'price_score': round(price, 2), 'semantic_score': round(semantic, 2),
-            'explanation': _canonical_json(json.loads(json.dumps(explanation))), 'status': status}
+            'explanation': _explanation_key(json.loads(json.dumps(explanation))), 'status': status}
 
 
 def snapshot_rows(conn, company_id) -> dict:
@@ -230,7 +250,7 @@ def snapshot_rows(conn, company_id) -> dict:
         for row in cursor:
             rows[(row['buyer'], row['listing'])] = {
                 **{name: float(row[name]) for name in ('score', 'location_score', 'land_score', 'building_score', 'price_score', 'semantic_score')},
-                'explanation': _canonical_json(row['explanation']), 'status': row['status']}
+                'explanation': _explanation_key(row['explanation']), 'status': row['status']}
     return rows
 
 
@@ -264,7 +284,11 @@ def load_new_points(conn, company_id, window, since) -> list:
 
 class HitsAdjuster:
     """Recorded hits of a buyer -> the hits Qdrant would return now: each new point that passes the query's filters (company,
-    document type, active, category, purpose) and ranks inside the top 50 of the category is inserted in score order."""
+    document type, active, category, purpose) and ranks inside the top 50 of the category is inserted in score order.
+
+    A new point whose score is within ``TIE_EPSILON`` of the last hit of a full list (or of the hit it would push out) is a
+    tie at the cut: Qdrant breaks it arbitrarily and the cosine computed here is not Qdrant's float32, so the adjuster does not
+    guess. ``check`` says so (``tie``) and the caller recomputes that buyer with live Qdrant."""
 
     def __init__(self, points):
         self.points = points
@@ -273,13 +297,13 @@ class HitsAdjuster:
             for category in point.categories:
                 self.by_category.setdefault(category, []).append(point)
 
-    def adjust(self, request, recorded):
-        """(hits, changed). Hits already recorded are never added twice (a replay's Qdrant already holds the new points)."""
+    def check(self, request, recorded):
+        """(hits, changed, tie). Hits already recorded are never added twice (a replay's Qdrant already holds the new points)."""
         if not self.points:
-            return recorded, False
+            return recorded, False, False
         purposes = matcher.PURPOSE_OFFERS.get(request.get('transaction_type') or 'unknown')
         allowed = {*purposes, 'unknown'} if purposes else None
-        vector, changed, adjusted = None, False, []
+        vector, changed, tie, adjusted = None, False, False, []
         for category, pairs in recorded:
             pool = self.points if category is None else self.by_category.get(category, ())
             have, extra = None, []
@@ -293,14 +317,22 @@ class HitsAdjuster:
                 if vector is None:
                     vector = embed(request['normalized_text'])
                 score = _dot(vector, point.vector)
-                if len(pairs) >= HITS_LIMIT and score <= pairs[-1][1]:
+                if len(pairs) >= HITS_LIMIT and score < pairs[-1][1] - TIE_EPSILON:
                     continue
                 extra.append((point.id, score))
             if extra:
-                pairs = sorted([*pairs, *extra], key=lambda hit: -hit[1])[:HITS_LIMIT]   # stable: ties keep the recorded first
+                merged = sorted([*pairs, *extra], key=lambda hit: -hit[1])   # stable: ties keep the recorded first
+                if len(merged) > HITS_LIMIT and merged[HITS_LIMIT - 1][1] - merged[HITS_LIMIT][1] <= TIE_EPSILON:
+                    tie = True
+                pairs = merged[:HITS_LIMIT]
                 changed = True
             adjusted.append((category, pairs))
-        return adjusted, changed
+        return adjusted, changed, tie
+
+    def adjust(self, request, recorded):
+        """(hits, changed) of ``check``."""
+        hits, changed, _tie = self.check(request, recorded)
+        return hits, changed
 
 
 @dataclass
@@ -327,6 +359,7 @@ class Prepared:
 class Result:
     rows: list = field(default_factory=list)            # (request, candidate): the rows R1 and R2 produce
     hits: dict = field(default_factory=dict)            # buyer id -> hits or exception to record (replaces the old rows)
+    dirty_buyers: set = field(default_factory=set)      # the buyers recomputed live: the dirty ones and the ties
     stats: dict = field(default_factory=dict)
 
 
@@ -344,9 +377,25 @@ def dirty_sets(prep: Prepared, state_hits: dict):
 def compute_incremental(prep: Prepared, state_hits: dict, new_points, dirty_buyers, dirty_listings, hits_for, progress,
                         limit=None) -> Result:
     """R1 and R2 (see the module docstring). ``hits_for(requests)`` yields the live Qdrant result (or exception) of each
-    request in order. No database write happens here."""
+    request in order. No database write happens here.
+
+    A clean buyer whose recorded top 50 a new point would enter at a tie (``HitsAdjuster.check``) joins R1: ``result.dirty_buyers``
+    is ``dirty_buyers`` plus those, and is what the caller must replace."""
     result, ctx = Result(), prep.ctx
     stats = result.stats
+    adjuster = HitsAdjuster(new_points) if new_points else None
+    adjusted, ties = {}, set()      # clean buyer -> the recorded hits with the new points in; the buyers to recompute live
+    if adjuster:
+        for row in prep.requests:
+            buyer = str(row['id'])
+            if buyer in dirty_buyers:
+                continue
+            hits, changed, tie = adjuster.check(row, state_hits[buyer].hits)
+            if tie:
+                ties.add(buyer)
+            elif changed:
+                adjusted[buyer] = hits
+    dirty_buyers = result.dirty_buyers = set(dirty_buyers) | ties
     r1 = [row for row in prep.requests if str(row['id']) in dirty_buyers]
     clean = [row for row in prep.requests if str(row['id']) not in dirty_buyers]
     total, done = len(prep.requests), 0
@@ -366,34 +415,22 @@ def compute_incremental(prep: Prepared, state_hits: dict, new_points, dirty_buye
         if close:
             close()
     stats['r1_buyers'], stats['r1_rows'], stats['r1_seconds'] = len(r1), len(result.rows), round(time.monotonic() - started, 2)
+    stats['tie_buyers'] = len(ties)
     started, before = time.monotonic(), len(result.rows)
-    stats['r2_buyers'], stats['hits_adjusted'] = 0, 0
+    stats['r2_buyers'], stats['hits_adjusted'] = 0, len(adjusted)
+    result.hits.update(adjusted)     # the recorded hits the new points entered, also for buyers with no dirty listing to match
     if dirty_listings and clean:
         rows = [row for row in prep.listings if str(row['id']) in dirty_listings]
         dirty_index = matcher.build_listing_index(rows, prep.location_index, ctx.monitored_ids)
-        adjuster = HitsAdjuster(new_points)
         for request in clean:
             buyer = str(request['id'])
-            recorded = state_hits[buyer].hits
-            hits, changed = adjuster.adjust(request, recorded)
-            if changed:
-                result.hits[buyer] = hits
-                stats['hits_adjusted'] += 1
+            hits = adjusted.get(buyer, state_hits[buyer].hits)
             for candidate in matcher.rank_candidates(matcher.match_request(request, dirty_index, ctx, hits), limit):
                 result.rows.append((request, candidate))
             done += 1
             if done % 250 == 0:
                 progress.report('match', done, total)
         stats['r2_buyers'] = len(clean)
-    elif new_points and clean:
-        # No dirty listing group, but new points can still enter the top 50 of the clean buyers: keep the recorded hits current.
-        adjuster = HitsAdjuster(new_points)
-        for request in clean:
-            buyer = str(request['id'])
-            hits, changed = adjuster.adjust(request, state_hits[buyer].hits)
-            if changed:
-                result.hits[buyer] = hits
-                stats['hits_adjusted'] += 1
     stats['r2_rows'], stats['r2_seconds'] = len(result.rows) - before, round(time.monotonic() - started, 2)
     return result
 
@@ -453,7 +490,10 @@ def _audit(conn, event_type, details):
                      (event_type, json.dumps(details, default=str)))
         conn.execute('RELEASE SAVEPOINT xm_audit')
     except Exception as exc:   # an audit row is never worth the job
-        conn.execute('ROLLBACK TO SAVEPOINT xm_audit')
+        try:
+            conn.execute('ROLLBACK TO SAVEPOINT xm_audit')
+        except Exception:      # the savepoint was never made (the transaction is already aborted): nothing to undo here
+            pass
         print(f'{event_type}: audit row not written: {exc}', flush=True)
 
 
@@ -471,6 +511,8 @@ def run(conn, company_id, *, limit_per_request, source, import_id, agent_name, m
     clock.lap('setup')
     reason = precheck(conn, company_id, state, fingerprint, parts, source=source,
                       limit_per_request=limit_per_request, ready=ready)
+    clock.lap('check')
+    digest, watermark = _digest_before_load(conn, company_id, window, state, ready, reason)
     clock.lap('check')
     universe = matcher.load_universe(conn, company_id, scope, window, with_members=False,
                                      dirty_since=state['watermark_at'] if reason is None else None)
@@ -500,7 +542,8 @@ def run(conn, company_id, *, limit_per_request, source, import_id, agent_name, m
     if flag == 'on' and reason is None:
         try:
             conn.execute('SAVEPOINT xm_incremental')
-            computed = _compute_phase(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, clock, progress, details)
+            computed = _compute_phase(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, digest, watermark,
+                                      clock, progress, details)
             conn.execute('RELEASE SAVEPOINT xm_incremental')
         except Exception as exc:   # nothing was written yet: undo what the computation did and run full
             print(f'Incremental matching failed, running full: {type(exc).__name__}: {exc}', flush=True)
@@ -512,7 +555,7 @@ def run(conn, company_id, *, limit_per_request, source, import_id, agent_name, m
     if inserted is None:
         shadow = flag == 'shadow' and reason is None
         inserted = _full_run(conn, company_id, prep, state, fingerprint, parts, ready, limit_per_request, flag, shadow,
-                             state_hits, dirty_buyers, dirty_listings, details, clock, progress)
+                             state_hits, dirty_buyers, dirty_listings, digest, watermark, details, clock, progress)
         if flag == 'shadow' and not shadow:
             _audit(conn, 'incremental_shadow', {'flag': 'shadow', 'would_run_incremental': False, 'reason': reason})
     matcher.finish_matching(conn, company_id, scope=scope, requests=requests, listings=listings, inserted=inserted,
@@ -529,6 +572,37 @@ def run(conn, company_id, *, limit_per_request, source, import_id, agent_name, m
     return inserted
 
 
+_BOUND_SQL = ("""SELECT max(d.created_at) AS at FROM xm.documents d JOIN xm.raw_messages r ON r.id=d.raw_message_id
+                 WHERE d.company_id=%s AND d.active AND (d.document_type='buyer_request'
+                       OR (d.document_type='property_listing' AND d.review_status='auto'))""" + in_window_sql('r'))
+
+
+def _digest_before_load(conn, company_id, window, state, ready, reason):
+    """(digest, watermark) the state of this run will record, taken BEFORE the universe is read.
+
+    The transaction is READ COMMITTED and a document edit takes no company lock, so a document that changes while the run
+    matches would, with a digest taken afterwards, be recorded as if the run had matched it. Taken first, every document row
+    the run reads is at least as new as the digest's: a change that lands between the digest and the load, or after the load,
+    makes the next run's digest differ (membership_changed, a full run), and nothing is ever skipped silently.
+
+    The watermark is the newest ``created_at`` among the documents the universe is made of (the filters of
+    ``matcher._stream_groups``): a document created later is dirty for the next run, one created earlier is covered by the
+    digest, which hashes every row of the company up to the watermark, whatever its status.
+    ``(None, None)``: nothing to record."""
+    if not ready:
+        return None, None
+    bound = conn.execute(_BOUND_SQL, (company_id, window)).fetchone()['at']
+    if bound is None:
+        return None, None
+    if reason is None:       # the digest up to the old watermark was just verified: add the documents created since
+        old, since = parse_digest(state['membership_digest']), state['watermark_at']
+        if bound <= since:
+            return old, since
+        added = membership_digest(conn, company_id, bound, after=since)
+        return tuple(left + right for left, right in zip(old, added)), bound
+    return membership_digest(conn, company_id, bound), bound
+
+
 @dataclass
 class Computed:
     """What the compute phase hands to the write phase."""
@@ -542,7 +616,8 @@ class Computed:
     watermark: object
 
 
-def _compute_phase(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, clock, progress, details):
+def _compute_phase(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, digest, watermark, clock, progress,
+                   details):
     """R1, R2 and what the write phase needs to know. Reads only."""
     new_points = load_new_points(conn, company_id, prep.window, state['watermark_at'])
     details['new_points'] = len(new_points)
@@ -556,14 +631,8 @@ def _compute_phase(conn, company_id, prep, state, state_hits, dirty_buyers, dirt
     existing_listings = [row['id'] for row in conn.execute('SELECT DISTINCT property_listing_id::text AS id FROM xm.matches WHERE company_id=%s', (company_id,)).fetchall()]
     stale_buyers, stale_listings = stale_ids(existing_buyers, existing_listings, prep)
     stale_hits = set(state_hits) - {str(row['id']) for row in prep.requests}
-    latest, old = prep.universe.latest, parse_digest(state['membership_digest'])
-    if latest is None or latest <= state['watermark_at']:
-        digest, watermark = old, state['watermark_at']
-    else:   # the verified digest plus the documents created since: the digest is additive
-        added = membership_digest(conn, company_id, latest, after=state['watermark_at'])
-        digest, watermark = tuple(left + right for left, right in zip(old, added)), latest
     clock.lap('dirty')
-    return Computed(result, dirty_buyers, dirty_listings, stale_buyers, stale_listings, stale_hits, digest, watermark)
+    return Computed(result, result.dirty_buyers, dirty_listings, stale_buyers, stale_listings, stale_hits, digest, watermark)
 
 
 def _insert_rows(conn, company_id, rows):
@@ -634,7 +703,7 @@ def record_state(conn, company_id, prep, fingerprint, parts, digest, watermark, 
 
 
 def _full_run(conn, company_id, prep, state, fingerprint, parts, ready, limit_per_request, flag, shadow, state_hits,
-              dirty_buyers, dirty_listings, details, clock, progress):
+              dirty_buyers, dirty_listings, digest, watermark, details, clock, progress):
     """The fast full run (the loop of ``matcher._recompute_matches_fast``) that records the hits and the state when the
     tables exist; with ``shadow`` the incremental result is computed on the side and compared with this run's rows."""
     requests = prep.requests
@@ -659,7 +728,7 @@ def _full_run(conn, company_id, prep, state, fingerprint, parts, ready, limit_pe
             hits = next(hits_stream)
             waited += time.monotonic() - before
             buyer = str(request['id'])
-            if ready:
+            if ready and limit_per_request is None:
                 hit_buffer.extend(hit_rows(company_id, buyer, hits))
             if official is not None and buyer in dirty_buyers:
                 official_hits[buyer] = hits
@@ -685,15 +754,18 @@ def _full_run(conn, company_id, prep, state, fingerprint, parts, ready, limit_pe
     clock.lap('full_loop')
     if shadow:
         _shadow(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, old_rows, official, official_hits,
-                snapshot_error, progress)
+                hit_buffer, snapshot_error, progress)
         clock.lap('shadow')
-    if ready and prep.universe.latest is not None:
+    if ready and prep.universe.latest is not None and digest is not None:
         try:   # bookkeeping: a failure here leaves no state, and the next run is full
             conn.execute('SAVEPOINT xm_record')
             conn.execute('DELETE FROM xm.matching_hits WHERE company_id=%s', (company_id,))
-            write_hit_rows(conn, hit_buffer)
-            record_state(conn, company_id, prep, fingerprint, parts, membership_digest(conn, company_id, prep.universe.latest),
-                         prep.universe.latest, full=True, flag=flag, details=details)
+            if limit_per_request is None:
+                write_hit_rows(conn, hit_buffer)
+                record_state(conn, company_id, prep, fingerprint, parts, digest, watermark, full=True, flag=flag, details=details)
+            else:   # a truncated result is not a base for an incremental run: leave no state
+                conn.execute('DELETE FROM xm.matching_state WHERE company_id=%s', (company_id,))
+                details['state'] = 'not recorded: limit_per_request'
             conn.execute('RELEASE SAVEPOINT xm_record')
         except Exception as exc:
             conn.execute('ROLLBACK TO SAVEPOINT xm_record')
@@ -704,20 +776,43 @@ def _full_run(conn, company_id, prep, state, fingerprint, parts, ready, limit_pe
     return inserted
 
 
+def _official_hits(hit_buffer, buyers):
+    """{buyer id: hits} of the full run, read back from the rows it is about to record (a buyer whose Qdrant call failed gets
+    an exception, as in the run)."""
+    wanted, found = set(buyers), {}
+    for _company, buyer, _position, category, failed, hits in hit_buffer:
+        if buyer not in wanted:
+            continue
+        if failed:
+            found[buyer] = RuntimeError('Qdrant failed in the full run')
+        else:
+            found.setdefault(buyer, []).append((category, [(pid, score) for pid, score in json.loads(hits)]))
+    return found
+
+
 def _shadow(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listings, old_rows, official, official_hits,
-            snapshot_error, progress):
+            hit_buffer, snapshot_error, progress):
     """Compute what an incremental run from the state before this run would have stored, compare it with the rows this
-    full run stored, and write the audit row. Never raises: a failure is logged and audited, the job goes on."""
+    full run stored, and write the audit row. Never raises: a failure is logged and audited, the job goes on.
+
+    The whole computation sits between one savepoint, opened before anything that can fail and rolled back (when it exists)
+    by any failure, so the official transaction is never left aborted."""
     started = time.monotonic()
     report = {'flag': 'shadow', 'would_run_incremental': True, 'dirty_buyers': len(dirty_buyers), 'dirty_listings': len(dirty_listings)}
+    opened = False
     try:
         if old_rows is None or official is None:
             raise RuntimeError(snapshot_error or 'no snapshot of the stored rows')
         conn.execute('SAVEPOINT xm_shadow')
+        opened = True
         new_points = load_new_points(conn, company_id, prep.window, state['watermark_at'])
-        result = compute_incremental(prep, state_hits, new_points, dirty_buyers, dirty_listings,
-                                     lambda requests: iter([official_hits[str(row['id'])] for row in requests]), progress)
-        conn.execute('RELEASE SAVEPOINT xm_shadow')
+
+        def live(requests):   # the full run's own Qdrant answers: the dirty buyers', and the tie buyers' read back from the record
+            missing = [str(row['id']) for row in requests if str(row['id']) not in official_hits]
+            known = {**official_hits, **_official_hits(hit_buffer, missing)} if missing else official_hits
+            return iter([known[str(row['id'])] for row in requests])
+        result = compute_incremental(prep, state_hits, new_points, dirty_buyers, dirty_listings, live, progress)
+        dirty_buyers = result.dirty_buyers
         stale_buyers, stale_listings = stale_ids({buyer for buyer, _ in old_rows}, {listing for _, listing in old_rows}, prep)
         drop_buyers, drop_listings = dirty_buyers | stale_buyers, dirty_listings | stale_listings
         incremental = {key: fields for key, fields in old_rows.items() if key[0] not in drop_buyers and key[1] not in drop_listings}
@@ -725,21 +820,26 @@ def _shadow(conn, company_id, prep, state, state_hits, dirty_buyers, dirty_listi
             incremental[(str(request['id']), str(candidate[1]['id']))] = candidate_fields(candidate)
         from matching_equivalence import compare
         verdict = compare(official, incremental, examples=5)
+        conn.execute('RELEASE SAVEPOINT xm_shadow')
+        opened = False
         report.update(
             equal=verdict['equal'], rows_full=verdict['rows_a'], rows_incremental=verdict['rows_b'], identical=verdict['identical'],
             only_in_full=verdict['only_in_a'], only_in_incremental=verdict['only_in_b'], changed=verdict['changed'],
             semantic_only=verdict['semantic_only']['count'], semantic_and_status=verdict['semantic_and_status'],
             changed_by_fields=verdict['changed_by_fields'], hits_adjusted=result.stats['hits_adjusted'],
+            tie_buyers=result.stats['tie_buyers'],
             examples={'only_in_full': verdict['examples']['only_in_a'], 'only_in_incremental': verdict['examples']['only_in_b'],
                       'changed': verdict['examples']['changed']})
         print(f"Incremental shadow: {'equal' if verdict['equal'] else 'DIFFERENT'}; {verdict['identical']} identical, "
               f"{verdict['only_in_a']} only in full, {verdict['only_in_b']} only in incremental, {verdict['changed']} changed "
               f"({verdict['semantic_only']['count']} semantic-only); {len(dirty_buyers)} dirty buyers, {len(dirty_listings)} dirty listings", flush=True)
     except Exception as exc:
-        try:
-            conn.execute('ROLLBACK TO SAVEPOINT xm_shadow')
-        except Exception:
-            pass
+        if opened:
+            try:
+                conn.execute('ROLLBACK TO SAVEPOINT xm_shadow')
+                conn.execute('RELEASE SAVEPOINT xm_shadow')
+            except Exception as rollback_exc:     # the connection is gone: nothing more to protect
+                print(f'Incremental shadow: rollback failed: {rollback_exc}', flush=True)
         report['error'] = f'{type(exc).__name__}: {str(exc)[:300]}'
         print(f'Incremental shadow failed: {report["error"]}', flush=True)
     report['seconds'] = round(time.monotonic() - started, 2)
