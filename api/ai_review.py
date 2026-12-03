@@ -38,7 +38,7 @@ from ai_keys import SecretUnavailable, key_secret, resolve_key_id
 from auth import current_user
 from company import MatchingFilterDefaults, company_row
 from db import connect
-from parser import clean_text, split_contact
+from parser import PHONE_PATTERN, clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
 from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, prompt_choice, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
@@ -434,13 +434,31 @@ HINT_FIELDS = ('transaction_type', 'categories', 'locations', 'strict_locations'
                'rent_price_max', 'rent_price_basis', 'facing', 'requirements')
 
 
+# Words that show a "signature" cut off by split_contact is really part of the request or listing (3 December 2026: a
+# buyer wrote "bisa hubungi sy." in the first sentence and split_contact dropped everything after it, "lokasi kota Batu"
+# and "luas -/+ 1000m" included, so the AI saw only "cari tanah" and recommended a 182 m2 plot in Citraland).
+_CONTENT_IN_TAIL = re.compile(r'\b(?:lokasi|area|daerah|luas|lt|lb|harga|budget|budged|kamar|kt|km|lantai|hadap|shm|shgb|hgb|sertifikat|'
+                              r'request|cari|dicari|butuh|dijual|disewa|jual|sewa|syarat|kriteria|m2|jt|juta|milyar|miliar|rb)\b|✅|☑|✔',
+                              re.I)
+_CONTACT_DETAILS = re.compile(r'https?://\S+|wa\.me/\S+|' + PHONE_PATTERN)
+# Signature lines that carry property words but no request or listing: agency taglines ("JUAL | BELI | SEWA | KPR")
+# and contact headings ("Info & Survey Lokasi:").
+_SIGNATURE_LINE = re.compile(r'(?im)^.*(?:jual\s*[|/,]?\s*beli|beli\s*[|/,]?\s*sewa|surve[yi]?\s+lokasi|info\s*(?:&|dan)\s*surve[yi]|'
+                             r'area\s+specialist|\bke\s+lokasi\b).*$')
+
+
 def prompt_text(row):
-    """The part's own text without the sender's signature (phones and names stay out of the prompt)."""
+    """The part's own text without the sender's signature (phones and names stay out of the prompt). When what
+    ``split_contact`` takes for the signature still holds the request or listing (property words, check marks), the
+    whole text is sent instead, without phone numbers and links."""
     count = int(row.get('segment_count') or 1)
     if count > 1 and row.get('segment_text'):
         return row['segment_text'].strip()
     text = clean_text(row.get('raw_text') or row.get('normalized_text') or '')
-    return split_contact(text)[0].strip() or text
+    own, tail = split_contact(text)
+    if tail and _CONTENT_IN_TAIL.search(_SIGNATURE_LINE.sub('', _CONTACT_DETAILS.sub('', tail))):
+        return re.sub(r'[ \t]+\n', '\n', _CONTACT_DETAILS.sub('', text)).strip()
+    return own.strip() or text
 
 
 def parsed_hints(row):

@@ -1003,3 +1003,24 @@ class ParallelBatchTests(JevCase):
         nothing = self.call(self.boss, f"/ai/review-runs/{run['id']}/retry", 'POST', status=400)
         self.assertIn('already has an answer', json.dumps(nothing))
         self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+
+
+class PromptTextTests(unittest.TestCase):
+    """What split_contact takes for a signature must not hide the request (3 December 2026, a Kota Batu buyer)."""
+
+    BUYER = ('Sy sedang mencari tanah utk buyer serius, bagi teman2 yg memiliki listing tanah/informasi tanah yg dijual, '
+             'bisa hubungi sy.\n\nRequest buyer :\n\n✅️lokasi kota Batu \n✅️luas -/+ 1000m\n✅️SHM/SHGB\n\nThanks🙏')
+
+    def test_a_request_after_hubungi_reaches_the_ai_without_phones(self):
+        text = ai_review.prompt_text({'raw_text': self.BUYER + '\nWA 081234567890 https://wa.me/6281234567890'})
+        self.assertIn('lokasi kota Batu', text)
+        self.assertIn('luas -/+ 1000m', text)
+        self.assertNotIn('081234567890', text)
+        self.assertNotIn('wa.me', text)
+
+    def test_a_plain_signature_and_an_agency_tagline_stay_out(self):
+        listing = 'Dijual kavling tanah Bukit Palma\nLuas 182 m2\nHarga 3,85 jt per m2\n\nHub LILY\nKonig Property\n081252833325'
+        self.assertNotIn('LILY', ai_review.prompt_text({'raw_text': listing}))
+        tagline = ('Dijual rumah Pakuwon LT 150 Harga 3 M\n\nHubungi :\n*Jimmy Lee* |\n*Winston Property*\n\n'
+                   '*JUAL | BELI | SEWA | KPR PROPERTY*')
+        self.assertNotIn('Jimmy', ai_review.prompt_text({'raw_text': tagline}))
