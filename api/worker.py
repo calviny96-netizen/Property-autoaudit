@@ -343,11 +343,12 @@ def process_nightly(now=None) -> bool:
             finally:
                 conn.close()
             print(f'Nightly full recompute of {company_id} started.', flush=True)
+            began = time.monotonic()
             try:
                 matches = recompute_matches(company_id, source='recompute')
-                print(f'Nightly full recompute of {company_id}: {matches} matches.', flush=True)
+                print(f'Nightly full recompute of {company_id}: {matches} matches in {time.monotonic() - began:.0f}s.', flush=True)
             except Exception as exc:
-                print(f'Nightly full recompute of {company_id} failed: {exc}', flush=True)
+                print(f'Nightly full recompute of {company_id} failed after {time.monotonic() - began:.0f}s: {exc}', flush=True)
             # Outside the exception handler (its traceback can retain the run's data), as after an import.
             release_unused_memory()
             return True

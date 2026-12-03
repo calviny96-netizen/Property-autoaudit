@@ -451,8 +451,9 @@ class ShadowTests(IncrementalCase):
             conn.execute('SELECT * FROM xm.no_such_table')
         with patch.object(incremental, 'load_new_points', fail_sql), redirect_stdout(io.StringIO()):
             outcome = self.shadow()
-        self.assertIn('no_such_table', outcome.shadow['error'])
-
+        self.assertFalse(outcome.shadow['would_run_incremental'])      # planning failed: the full run stands alone
+        self.assertIn('no_such_table', outcome.shadow['reason'])
+        self.assertEqual(outcome.effects['state']['mode'], 'shadow')    # the transaction was never aborted
 
     def test_a_failure_after_the_comparison_savepoint_never_fails_the_job(self):
         """A bug in the comparison (after the incremental computation) used to hit a savepoint that was already released:
@@ -551,7 +552,7 @@ class SaturatedTopFiftyTests(PathsMixin, ServerTestCase):
         kit._import(self, self.scenario, second, {label: kit._stamp(5 - n) for n, label in enumerate(second)})
         self.scenario.ids.update({label: kit.document_id(self.company_id, text) for label, text in second.items()})
         self.ids = self.scenario.ids
-        patcher = patch.dict(os.environ, {'XM_INCREMENTAL_MAX_DIRTY': '0.5'})
+        patcher = patch.dict(os.environ, {'XM_INCREMENTAL_MAX_DIRTY': '1'})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -561,11 +562,10 @@ class SaturatedTopFiftyTests(PathsMixin, ServerTestCase):
         self.assertIncremental(outcome)
         self.assertGreater(outcome.run['hits_adjusted'], 0)      # the insertion path ran for some clean buyer
         self.assertGreater(outcome.run['new_points'], 0)
+        # Equal to a full run at the same Qdrant state: the pair a new point pushed out of a top 50 is evaluated again too.
         verdict = eq.compare(outcome.full['rows'], outcome.candidate['rows'])
-        # No pair appears or vanishes. What can differ is the documented deviation: an old clean pair whose hit the new point
-        # pushed out of a top 50 keeps the semantic score it had until the next full run; the dirty groups are exact.
-        self.assertEqual((verdict['only_in_a'], verdict['only_in_b']), (0, 0), verdict['examples'])
-        self.assertEqual(verdict['changed'], verdict['semantic_only']['count'] + verdict['semantic_and_status'], verdict['examples'])
+        self.assertTrue(verdict['equal'], verdict['examples'])
+        self.assertTrue(eq.compare(outcome.full['groups'], outcome.candidate['groups'])['equal'])
         dirty = {self.ids['listing_near'], self.ids['listing_far']}
         changed = {key for key in outcome.full['rows'] if outcome.full['rows'][key] != outcome.candidate['rows'].get(key)}
         self.assertFalse({key for key in changed if key[1] in dirty or key[0] == self.ids['buyer_f']}, 'a dirty group differs from a full run')
@@ -935,6 +935,176 @@ class TieTests(unittest.TestCase):
         self.assertEqual(result.dirty_buyers, {'b1'})
         self.assertEqual(result.hits, {'b1': 'live'})
         self.assertEqual((result.stats['tie_buyers'], result.stats['hits_adjusted']), (1, 0))
+
+
+def listing_texts(count, start=0, location='Surabaya Barat', every_third_by=None):
+    """``count`` similar listings (the top 50 of a category is saturated with 60 of them); every third one by ``every_third_by``."""
+    out = {}
+    for k in range(start, start + count):
+        who = every_third_by if every_third_by and k % 3 == 0 else 'Sales'
+        out[f'l{k}'] = f'Dijual rumah {location} LT {100 + k} Harga {1.5 + k / 100:.2f} M\nContact: {who} 0812345{70000 + k}'.replace('.', ',')
+    return out
+
+
+class DisplacementCase(PathsMixin, ServerTestCase):
+    """Three uploads of a company with a saturated category: a new point that enters a clean buyer's recorded top 50 pushes
+    its last hit out. The old (clean buyer, clean listing) pair must then be what a full run stores (round 2 findings)."""
+    MODE = 'company'
+
+    def build(self, first, second, third=None, terms=None):
+        self.company, self.owner, self.boss = self.make_company('Displacement')
+        self.company_id = self.company['company_id']
+        self.scenario = kit.Scenario(self.company_id, self.owner, self.boss)
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [kit.WATCHED]})
+        if terms:
+            with connect() as conn:
+                conn.execute('UPDATE xm.app_preferences SET search_terms=%s WHERE company_id=%s', (terms, self.company_id))
+                conn.commit()
+        self.upload_batch(first, 40)
+        with connect() as conn:
+            self.since = conn.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+        self.upload_batch(second, 10)
+        self.since_third = None
+        if third is not None:
+            with connect() as conn:
+                self.since_third = conn.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+            self.upload_batch(third, 3)
+        self.ids = self.scenario.ids
+        for label, text in self.scenario.texts.items():
+            self.ids[label] = kit.document_id(self.company_id, text)
+        patcher = patch.dict(os.environ, {'XM_INCREMENTAL_MAX_DIRTY': '1'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def upload_batch(self, texts, days):
+        messages = [(text, '~ Agent', kit._stamp(days - n % 5)) for n, text in enumerate(texts.values())]
+        self.process(self.upload(self.owner, messages=messages, agent='Displacement', matching_mode=self.MODE))
+        self.scenario.texts.update(texts)
+
+    def assertEqualRows(self, outcome, label=''):
+        for part in ('rows', 'groups'):
+            verdict = eq.compare(outcome.full[part], outcome.candidate[part])
+            self.assertTrue(verdict['equal'], f'{label} {part}: ' + json.dumps(verdict, indent=1, default=str)[:2500])
+
+
+NO_LOCATION_BUYERS = {f'b{k}': f'Buyer request rumah LT {120 + 7 * k} Budget {2 + k % 3} M\nContact: Rina 0812999{1000 + k}' for k in range(6)}
+NEW_NEAR = {'new_a': 'Dijual rumah Surabaya Barat LT 127 Harga 1,9 M\nContact: Budi 081234500001',
+            'new_b': 'Dijual rumah Surabaya Barat LT 134 Harga 1,95 M\nContact: Budi 081234500002'}
+
+
+class DisplacementTests(DisplacementCase):
+    def test_company_mode_without_terms_a_buyer_without_a_location_loses_the_displaced_pair(self):
+        """Qdrant is the only route of such a pair: the full run does not have it once a new point displaced the hit."""
+        self.build({**listing_texts(60), **NO_LOCATION_BUYERS}, NEW_NEAR)
+        outcome = self.compare_paths(grows=True)
+        self.assertIncremental(outcome)
+        self.assertGreater(outcome.run['hits_adjusted'], 0)
+        self.assertGreater(outcome.run['displaced_pairs'], 0)
+        self.assertEqualRows(outcome)
+
+    def test_the_displaced_pair_gets_the_default_semantic_score_in_every_mode(self):
+        """Terms mode: the old pair stays a candidate through its monitored listing, but its hit is gone: score 50."""
+        self.build({**listing_texts(60, every_third_by='Budi'), **NO_LOCATION_BUYERS}, NEW_NEAR, terms=['budi'])
+        outcome = self.compare_paths(grows=True)
+        self.assertIncremental(outcome)
+        self.assertGreater(outcome.run['displaced_pairs'], 0)
+        self.assertEqualRows(outcome)
+
+    def test_sales_mode(self):
+        self.MODE = 'sales'
+        first = listing_texts(60, every_third_by=kit.WATCHED)
+        self.build({**first, **NO_LOCATION_BUYERS, 'bw': f'Buyer request rumah Surabaya Barat LT 130 Budget 2 M\nContact: Rina {kit.WATCHED}'},
+                   NEW_NEAR)
+        outcome = self.compare_paths(grows=True)
+        self.assertIncremental(outcome)
+        self.assertEqualRows(outcome)
+
+    def test_two_incrementals_in_a_row_end_with_the_rows_of_a_full_run(self):
+        third = {'new_c': 'Dijual rumah Surabaya Barat LT 141 Harga 2,1 M\nContact: Budi 081234500003',
+                 'new_d': 'Dijual rumah Surabaya Barat LT 133 Harga 1,93 M\nContact: Budi 081234500004'}
+        second = {**NEW_NEAR, 'buyer_n': 'Buyer request rumah Surabaya Barat LT 131 Budget 2 M\nContact: Rina 0812999777'}
+        self.build({**listing_texts(60), **NO_LOCATION_BUYERS}, second, third=third)
+        with eq.Session(self.company_id, 'stub') as session:
+            session.ensure_state_tables()
+            session.reset_state()
+            hidden = session.hide_since(self.since)
+            session.refresh_qdrant()
+            session.run('baseline', ON, source='import', groups=True)
+            early = {row['id'] for row in session.conn.execute(
+                'SELECT id FROM xm.documents WHERE id=ANY(%s) AND created_at<=%s', (hidden, self.since_third)).fetchall()}
+            session.restore([doc for doc in hidden if doc in early])
+            session.refresh_qdrant()
+            first_run = session.run('first', ON, source='import', groups=True)
+            session.restore([doc for doc in hidden if doc not in early])
+            session.refresh_qdrant()
+            last = session.run('second', ON, source='import', groups=True)
+            full = session.run('full', REFERENCE, source='import', groups=True)
+        outcome = Outcome(first_run, last, full, {})
+        self.assertEqual(outcome.path, 'incremental', outcome.run)
+        self.assertEqualRows(outcome, 'second incremental')
+
+    def test_a_pair_whose_hit_stays_is_not_touched(self):
+        """A new point far below the cut changes no hit: no pair is re-evaluated."""
+        self.build({**listing_texts(60), **NO_LOCATION_BUYERS},
+                   {'far': 'Dijual ruko Jakarta Pusat LT 900 Harga 20 M\nContact: Budi 081234500009'})
+        outcome = self.compare_paths(grows=True)
+        self.assertIncremental(outcome)
+        self.assertEqual(outcome.run['displaced_pairs'], 0)
+        self.assertEqualRows(outcome)
+
+    def test_the_tie_buyers_count_towards_the_dirty_limit(self):
+        """A buyer the adjuster cannot decide joins R1: it is as dirty as one with a new document."""
+        self.build({**listing_texts(60), **NO_LOCATION_BUYERS}, NEW_NEAR)
+        real = incremental.HitsAdjuster.check
+
+        def every_clean_buyer_is_a_tie(self_, request, recorded):
+            hits, changed, _tie = real(self_, request, recorded)
+            return hits, changed, True
+        with patch.dict(os.environ, {'XM_INCREMENTAL_MAX_DIRTY': '0.5'}), \
+                patch.object(incremental.HitsAdjuster, 'check', every_clean_buyer_is_a_tie):
+            outcome = self.compare_paths(grows=True)
+        self.assertFull(outcome, 'dirty_over_limit')
+        self.assertEqualRows(outcome)
+
+
+class GuardTests(IncrementalCase):
+    def test_a_malformed_hits_row_falls_back_to_a_full_run(self):
+        """The reading of the recorded hits is part of the incremental run: it fails over to a full run, not the import."""
+        def after_baseline(session):
+            session.conn.execute("UPDATE xm.matching_hits SET hits='[[1]]'::jsonb WHERE company_id=%s AND NOT failed", (self.company_id,))
+        with redirect_stdout(io.StringIO()):
+            outcome = self.compare_paths(after_baseline=after_baseline)
+        self.assertFull(outcome, 'incremental_error')
+        self.assertSame(outcome)
+        self.assertIsNotNone(outcome.effects['state'])      # the full run recorded a new state
+
+    def test_a_database_error_while_planning_falls_back_to_a_full_run(self):
+        def fail_sql(conn, company_id, window, since):
+            conn.execute('SELECT * FROM xm.no_such_table')
+        with patch.object(incremental, 'load_new_points', fail_sql), redirect_stdout(io.StringIO()):
+            outcome = self.compare_paths()
+        self.assertFull(outcome, 'incremental_error')
+        self.assertSame(outcome)
+
+    def test_a_last_full_run_older_than_the_limit_goes_full(self):
+        def after_baseline(session):
+            session.conn.execute("UPDATE xm.matching_state SET last_full_at=now() - interval '73 hours' WHERE company_id=%s", (self.company_id,))
+        outcome = self.compare_paths(after_baseline=after_baseline)
+        self.assertFull(outcome, 'full_too_old')
+        self.assertSame(outcome)
+        self.assertGreater(outcome.effects['state']['last_full_at'], datetime.now(WIB) - timedelta(hours=1))   # a full run records a new base
+
+    def test_the_age_limit_is_configurable_and_a_young_state_stays_incremental(self):
+        def after_baseline(session):
+            session.conn.execute("UPDATE xm.matching_state SET last_full_at=now() - interval '30 hours' WHERE company_id=%s", (self.company_id,))
+        outcome = self.compare_paths(after_baseline=after_baseline)
+        self.assertIncremental(outcome)
+        with patch.dict(os.environ, {'XM_INCREMENTAL_MAX_AGE_HOURS': '24'}):
+            outcome = self.compare_paths(after_baseline=after_baseline)
+        self.assertFull(outcome, 'full_too_old')
+        with patch.dict(os.environ, {'XM_INCREMENTAL_MAX_AGE_HOURS': '0'}):       # 0: no limit
+            outcome = self.compare_paths(after_baseline=after_baseline)
+        self.assertIncremental(outcome)
 
 
 class InputsGuardTests(unittest.TestCase):
