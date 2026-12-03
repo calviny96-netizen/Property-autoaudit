@@ -624,6 +624,14 @@ def _plain(value):
 _BRACKET_LIMIT = re.compile(r"\((?=[^()]*\b(?:min(?:imal|im)?|max|maks(?:imal)?|paling|kurang|bawah)\b)[^()]*\)")
 
 
+# The connector of a range ("2000-2500", "2000 s/d 2500", "2000 s.d 2500", "2000 sampai dengan 2500", "2000 hingga 2500").
+_RANGE_TO = r"(?:-|–|s/d|s\.\s?d\.?|sd(?![a-z])|sampai(?:\s+dengan)?|hingga)"
+# What may not follow the second number of an area range: a floor, a price or a count ("100 - 200 jt", "min 5 - 6 KT",
+# "1000 - 250.000/m2"), so that it is no upper end of the area.
+_NOT_AREA_AFTER = (r"(?!\s*(?:/(?=\s?[a-z²])|(?:lantai|lt|tingkat|storeys?|floors?|jt|jta|juta\w*|miliar|milyar|rb|ribu|kt|kamar|km|unit|pintu|ton|"
+                   r"ft|feet|orang|%)\b))")
+
+
 def _range_from_line(line: str) -> tuple[float | None, float | None]:
     # "LT 2500-3500 (paling min 2300 ga mau dibawah itu)": the stated range wins over the remark in brackets
     # (matching_rules reads such a remark as a hard minimum).
@@ -648,7 +656,8 @@ def _range_from_line(line: str) -> tuple[float | None, float | None]:
     # An explicitly stated area wins over rounded frontage/depth dimensions.
     explicit = re.search(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:m2|m²)\b", line)  # "4.451,7 m²"
     if explicit and not re.search(r"(?:\d\s*(?:-|–|s/d|sampai|sd)|[<>]|min|max|maks)", line[:explicit.start()]) \
-            and not re.search(r"[x×]\s*$", line[:explicit.start()]):  # "12x18m²" is a dimension
+            and not re.search(r"[x×]\s*$", line[:explicit.start()]) \
+            and not re.match(r"\s*" + _RANGE_TO + r"\s*\d+(?:[.,]\d+)?" + _NOT_AREA_AFTER, line[explicit.end():]):  # "12x18m²" is a dimension; "3000 m2 - 5000 m2" a range
         value = _number(explicit.group(1))
         return value, value
     stated = re.match(r"[\s:=.]*(\d+(?:[.,]\d+)?)\s*(?:meter|mtr|m)?\s*(?:[.,;|]?\s*(?:\(|dimensi|ukuran|uk\b|lebar)"
@@ -660,20 +669,27 @@ def _range_from_line(line: str) -> tuple[float | None, float | None]:
     if dimension:
         result = _number(dimension.group(1)) * _number(dimension.group(2))
         return result, result
-    # "LT5000-9000 ┃ lebar min40-50": a bound written for the frontage or depth is not the area's.
+    # "LT5000-9000 ┃ lebar min40-50": a bound or number written for the frontage or depth is not the area's.
     bounded = re.split(r"\b(?:lebar|lbr|panjang|pjg)\b", line)[0]
     minimum = re.search(r"\bmin(?:imum|imal|im)?\.?\s*(\d+(?:[.,]\d+)?)", bounded)
     maximum = re.search(r"\b(?:maks(?:imal|imum)?|max(?:imum)?)\.?\s*(\d+(?:[.,]\d+)?)", bounded)
-    # "minim 2000- 2500", "minimal 2000 s/d 3000": a range after "min" keeps its upper end ("LB min 220 - 2 lantai" does not).
-    min_range = re.search(r"\bmin(?:imum|imal|im)?\.?\s*(\d+(?:[.,]\d+)?)\s*(?:m2|m²|meter|mtr|m)?\s*(?:-|–|s/d|sampai|sd)\s*"
-                          r"(\d+(?:[.,]\d+)?)(?!\s*(?:lantai|lt|tingkat|storeys?|floors?)\b)", bounded)
-    if min_range and not maximum and _number(min_range[1]) <= _number(min_range[2]):
+    # "minim 2000- 2500", "minimal 2000 s/d 3000", "min 250an-300an": a range after "min" keeps its upper end ("LB min 220 - 2
+    # lantai", "LT min 100 - 200 jt" and "min 1000 - 5.000.000" do not: a count, a price or a number far too large).
+    min_range = re.search(r"\bmin(?:imum|imal|im)?\.?\s*(\d+(?:[.,]\d+)?)\s*(?:m2|m²|meter|mtr|m|an)?\s*" + _RANGE_TO + r"\s*"
+                          r"(\d+(?:[.,]\d+)?)(?![.,]\d)" + _NOT_AREA_AFTER, bounded)
+    if min_range and not maximum and _number(min_range[1]) <= _number(min_range[2]) <= 30 * _number(min_range[1]):
         return _number(min_range[1]), _number(min_range[2])
     if minimum or maximum:
         return _number(minimum[1]) if minimum else None, _number(maximum[1]) if maximum else None
+    # The numbers after the frontage or depth are not the area's either ("LT 5000 ┃ lebar 40-50"), unless the text before it
+    # holds none but a list number ("4. Luas tanah yang gede min lebar tanah 12-15").
+    if _DIGIT.search(re.sub(r"^\s*\d+\s*[.)]\s*", "", bounded)):
+        line = bounded
     # "LB 220 - 2 lantai": a floor count after a dash is not the upper end of the area.
     line = re.sub(r"[-–]\s*\d+(?:[.,]\d+)?\s*(?:lantai|lt|tingkat|storeys?|floors?)\b", " ", line)
-    ranged = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:-|–|s/d|sampai|sd)\s*(\d+(?:[.,]\d+)?)", line)
+    # "3000 m2 - 5000 m2" (a unit before the connector) must not read a price or a count as its upper end; "3000-5000" keeps its old reading.
+    ranged = re.search(r"(?<![a-z])(\d+(?:[.,]\d+)?)\s*" + _RANGE_TO + r"\s*(\d+(?:[.,]\d+)?)", line) or \
+        re.search(r"(?<![a-z])(\d+(?:[.,]\d+)?)\s*(?:m2|m²|meter|mtr|an)\s*" + _RANGE_TO + r"\s*(\d+(?:[.,]\d+)?)" + _NOT_AREA_AFTER, line)
     if ranged:
         lo, hi = _number(ranged.group(1)), _number(ranged.group(2))
         return (lo, lo) if lo > hi else (lo, hi)  # an inverted range is malformed: the stated value counts
@@ -727,7 +743,15 @@ def _areas(text: str, kind: str) -> tuple[float | None, float | None]:
     match = next((m for m in _AREA_RES[kind].finditer(text) if not re.match(r"[*+±~\-\s]*\d+\s*(?:lantai|tingkat)\b", m.group(1))
                   and not re.search(r"\b(?:panjang|lebar|tinggi)[ \t]*$", text[max(0, m.start() - 10):m.start()])), None)
     if match:
-        lo, hi = _range_from_line(match.group(1))
+        value = match.group(1)
+        # "minimal 500m2 -1200m2", "LT 3000 m2 sampai 5000 m2": the capture ends after the first unit, the range goes on.
+        more = re.match(r"\s*" + _RANGE_TO + r"\s*\d+(?:[.,]\d+)?(?![.,]\d)" + _NOT_AREA_AFTER + r"(?:\s*(?:m2|m²|meter|mtr|an)\b)?",
+                        text[match.end():]) if re.search(r"(?:m2|m²|meter|mtr)\s*$", value) else None
+        if more:
+            extended = _range_from_line(value + more.group())
+            if extended[0] is not None and extended[1] is not None and extended[0] < extended[1] <= 30 * extended[0]:
+                value = value + more.group()
+        lo, hi = _range_from_line(value)
         bound = _AREA_BOUND_BEFORE.search(text[max(0, match.start() - 20):match.start()])
         if bound and lo is not None and lo == hi:
             return (lo, None) if bound.group("min") else (None, hi)
@@ -1706,7 +1730,11 @@ _STRICT_ELSE = re.compile(
     r"|(?:" + _STRICT_NEG + r")\s*(?:lokasi|area|daerah|tempat)\s+lain"
     r"|di\s*luar\s+(?:itu|ini|(?:lokasi|area|daerah)\s+(?:itu|ini|tsb|tersebut))\s*,?\s*(?:" + _STRICT_NEG + r"))")
 _STRICT_NEGATED = re.compile(r"\b(?:tidak|tdk|gak|ga|g|gk|nggak|ngga|enggak|ndak|tak)\s*$")
-_OUTSIDE_ALLOWED = re.compile(r"\b(?:bisa|boleh|bs|blh)\s+(?:juga\s+)?(?:di\s*)?luar\b")
+# "bisa luar surabaya", "boleh di luar kota": other areas are accepted ("luar biasa" is not an area; a negator before
+# "bisa" ("tidak bisa luar sidoarjo", "gak boleh luar kota") makes it a refusal, which is checked at the match).
+_OUTSIDE_ALLOWED = re.compile(r"\b(?:bisa|boleh|bs|blh)\s+(?:juga\s+)?(?:di\s*)?luar\b(?!\s+biasa\b)")
+# A negated "harus/hanya/wajib" right before the end of the text or a place: "tidak hanya di", "gak harus".
+_STRICT_NEGATED_MARKER = re.compile(r"\b(?:tidak|tdk|gak|ga|g|gk|nggak|ngga|enggak|ndak|tak)\s+(?:harus|hanya|wajib|khusus|musti|cuma)\b(?:\s+[a-z]+){0,3}\s*$")
 _STRICT_SUFFIX = re.compile(r"\bonly\b|(?<=\w)only\b")
 _STRICT_PREFIX = re.compile(
     r"\b(?P<marker>only|hanya|khusus|wajib|harus)\b(?P<mau>(?:\s+(?:mau|mencari|cari|dicari|yang|yg|area|daerah|lokasi|kawasan|wilayah|di|in|at|seputar|cluster|perumahan|komplek|kompleks)\b|\s*:)*)\s*(?P<phrase>[^\n]{2,90})")
@@ -1809,10 +1837,14 @@ def _strict_locations(lines, places, wanted):
                     hits += places.recognize(positive[suffix.end():], strict=True)
                 if not known and short and _PLACE_CUE.search(segment):
                     hits += _free_places(_clean_phrase(before))
-        for m in _STRICT_PREFIX.finditer(positive):
-            # "tdk harus surabaya", "gak harus di sidoarjo": a negated marker allows other areas.
+        scan = 0
+        while (m := _STRICT_PREFIX.search(positive, scan)):
+            # "tdk harus surabaya", "gak harus di sidoarjo": a negated marker allows other areas. The scan goes on right after
+            # the marker, so a real one later in the phrase still counts ("ga harus baru, harus sidoarjo").
             if _STRICT_NEGATED.search(positive[:m.start()]):
+                scan = m.end("marker")
                 continue
+            scan = m.end()
             phrase = _clean_phrase(m.group("phrase"))
             # "hanya 1 jam dari Surabaya", "hanya dekat tol": distance or proximity, not an area.
             if re.match(r"\s*(?:\d|dekat|dkt|near|sekitar|deket)", m.group("phrase")) or \
@@ -1825,6 +1857,8 @@ def _strict_locations(lines, places, wanted):
             elif short and prep:
                 hits += _free_places(phrase)
         for m in _STRICT_SAJA.finditer(positive):
+            if _STRICT_NEGATED_MARKER.search(positive[:m.start("phrase")]) or _STRICT_NEGATED.search(positive[:m.start()]):
+                continue  # "tidak hanya di sidoarjo saja": not only that area
             raw_phrase = m.group("phrase")
             phrase = _clean_phrase(raw_phrase, digits=False)
             named = places.recognize(phrase, strict=True)
@@ -1839,10 +1873,18 @@ def _strict_locations(lines, places, wanted):
             ends = [m.end() for m in places.loose_pattern.finditer(head)]
             # At most two non-stop words may follow the place ("Manyar Kertoadi saja").
             gap = re.findall(r"[a-z]+", head[ends[-1]:]) if ends else None
-            if not near.search(head) and gap is not None and len(gap) <= 2 and not any(_PHRASE_STOP.search(w) for w in gap):
+            if not near.search(head) and not _STRICT_NEGATED_MARKER.search(head) and gap is not None and len(gap) <= 2 \
+                    and not any(_PHRASE_STOP.search(w) for w in gap):
                 hits += places.recognize(head, strict=True)
-        if _OUTSIDE_ALLOWED.search(positive):
-            hits = []  # "bisa luar surabaya": the buyer accepts other areas, so nothing on this line is exclusive
+        # "bisa luar surabaya": the buyer accepts other areas than the one the allowance names, so that area is not
+        # exclusive. An allowance without a place ("bisa luar kota", "boleh luar") lifts everything on the line; one that
+        # names another area leaves the rest strict ("harus sidoarjo, boleh luar surabaya"), as the same two sentences
+        # on separate lines do. A refusal ("tidak bisa luar sidoarjo") is no allowance.
+        for m in _OUTSIDE_ALLOWED.finditer(positive):
+            if _STRICT_NEGATED.search(positive[:m.start()]):
+                continue
+            allowed = places.recognize(positive[m.end():], strict=True)
+            hits = [h for h in hits if allowed and not any(h == a or a in places.ancestors(h) or h in places.ancestors(a) for a in allowed)]
         found += [p for p in hits if not (p == "surabaya" and len(hits) > 1)]
         previous = line
     out = []
