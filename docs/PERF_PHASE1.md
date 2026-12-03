@@ -1,0 +1,188 @@
+# Optimasi Fase 1: matching inkremental (rencana, 3 Des 2026)
+
+Tujuan: waktu matching per upload turun dari puluhan menit (Konig) menjadi beberapa menit, tanpa mengubah hasil.
+Semua langkah di belakang flag yang default-nya **mati**. Setiap langkah bisa di-deploy dan di-rollback sendiri.
+
+## 1. Hasil pengukuran (laptop, data produksi 2 Des 2026)
+
+Replika read-only dari `_recompute_matches` (`api/matcher.py`), Konig penuh: 7.314 buyer unik, 37.423 listing unik.
+
+| Bagian | Konig | RayWhite |
+|---|---|---|
+| Memuat buyer + 472 ribu baris listing, dedupe | 183 s | 33 s |
+| `prepare_document` + indeks | 28 s | 7 s |
+| Query Qdrant | **1.331 s (60% loop)**, 8.483 call, rata-rata 157 ms | 57 s (53%) |
+| Mengumpulkan kandidat | 322 s | 10 s |
+| Saring awal (monitored, jual/sewa, teks duplikat) | 151 s | 7 s |
+| `assess_pair` | 380 s, 3,48 juta call | 31 s, 305 ribu call |
+| **Total** | **2.434 s (40,6 menit)** | **149 s** |
+
+Di production, tahap "match" Konig 2.354–3.435 s dan tahap "finish" 51–58 s. Satu upload Konig membawa 15–46 grup
+buyer baru (dari 7.300) dan 55–193 grup listing baru (dari 37.400), ditambah 161–655 grup listing lama yang
+mendapat salinan baru.
+
+## 2. Kenapa lambat, dan kenapa inkremental bisa tepat
+
+- Setiap upload menghapus **semua** pasangan perusahaan, lalu setiap buyer unik dihitung ulang terhadap listing
+  (`matcher.py:164-252`).
+- Pasangan hanya disimpan kalau buyer **atau** listing-nya "monitored", yaitu milik sales di watchlist atau
+  mengandung keyword perusahaan (`matcher.py:223`).
+- Semua perusahaan sekarang memakai mode sales, atau mode company dengan keyword. Di mode ini kandidat buyer B
+  adalah: semua listing dengan kategori yang sama kalau B monitored, atau hanya listing monitored dengan kategori
+  yang sama kalau B tidak monitored (`matcher.py:194-197`).
+- Jalur lain (lokasi, cluster terdekat, Qdrant) hanya menambah subset dari himpunan itu. Pengecualiannya buyer
+  tanpa kategori, yang kandidatnya hanya dari hasil Qdrant.
+- Qdrant hanya menentukan skor `semantic`: `cosine × 100` kalau listing masuk top-50 buyer, selain itu 50
+  (`matcher.py:231`). Hanya 238 dari 82.518 pasangan Konig (0,3%) yang skornya berasal dari Qdrant.
+- Kesimpulan: pasangan yang perlu dihitung ulang hanya pasangan yang melibatkan grup buyer atau grup listing yang
+  berubah. Penilaian setiap pasangan (`assess_pair`) hanya bergantung pada dua dokumen itu, setting, tabel lokasi
+  dan skor semantic.
+
+### Definisi "hasil sama"
+
+- Baris dibandingkan pada `buyer_request_id`, `property_listing_id`, `score`, semua skor komponen, `explanation`
+  dan `status`. `id`, `created_at` dan `updated_at` tidak ikut, karena sekarang pun baru di setiap run.
+- Qdrant mode biasa (HNSW) memberi hasil identik pada koleksi yang tidak berubah (dua run penuh: 0 selisih). Hasil
+  baru bisa berubah setelah titik baru masuk ke koleksi. Ini sudah terjadi hari ini antar dua run penuh.
+- Target: hasil inkremental = hasil hitung penuh pada state database dan Qdrant yang sama. Satu pengecualian
+  terdokumentasi: titik baru yang menggeser hit lama keluar dari top-50 buyer lama. Efeknya hanya pada skor
+  semantic sebagian kecil dari 0,3% baris, dan bersih lagi di hitung penuh berikutnya.
+- Satu ketidakpastian lama yang ikut dibawa: kalau satu listing muncul di 2 kategori hasil Qdrant, skor semantic
+  yang dipakai adalah hit terakhir. Urutan kategorinya mengikuti urutan `set` Python. Replay memakai urutan yang
+  tercatat, jadi tetap sama.
+
+## 3. Langkah-langkah
+
+| # | Langkah | Flag | Mengubah hasil? |
+|---|---|---|---|
+| 1 | Alat uji kesamaan: test + replay data asli dalam transaksi yang di-rollback | - | Tidak, hanya alat uji |
+| 2 | Percepatan hitung penuh | `XM_MATCHING_FAST=1` | Tidak (dibuktikan dengan langkah 1) |
+| 3 | Matching inkremental | `XM_INCREMENTAL_MATCHING=off\|shadow\|on` | Tidak (shadow mode membuktikannya di production) |
+| 4 | Antrian worker per perusahaan | `XM_WORKER_LANES=1` (sekarang) / `2` | Tidak |
+| 5 | Hitung penuh terjadwal malam hari (saat inkremental `on`) | ikut langkah 3 | Tidak |
+
+### Langkah 1: alat uji kesamaan
+
+- `api/matching_equivalence.py` (modul + CLI) menjalankan run penuh dan/atau inkremental di dalam satu transaksi
+  lalu **ROLLBACK**, mengambil semua baris `xm.matches`, lalu membandingkannya: hanya-di-A, hanya-di-B, skor/status
+  beda, dan beda yang hanya karena semantic. Tidak ada data yang tersimpan.
+- Skenario data asli: dokumen yang dibuat setelah waktu T disembunyikan sementara (`active=false` di transaksi yang
+  sama). Lalu urutannya: run penuh (baseline + catatan hit) → aktifkan lagi → run inkremental → run penuh →
+  bandingkan. Qdrant tidak berubah selama replay, jadi hasilnya harus identik 100%.
+- Test unit/integrasi memakai stub Qdrant deterministik (top-50 cosine yang tepat atas dokumen di database test).
+  Skenarionya: buyer baru, listing baru, salinan dengan id lebih kecil (canonical berganti), salinan yang membuat
+  grup jadi monitored, buyer tanpa kategori, jual/sewa campur, dokumen di luar window.
+
+### Langkah 2: percepatan hitung penuh (hasil identik)
+
+Hitung penuh tetap dipakai untuk Reprocess, perubahan setting, dan sebagai cadangan inkremental.
+
+- **2a.** Query Qdrant dijalankan lebih dulu di thread pool (4 sekaligus) sambil CPU menilai pasangan. Koneksi
+  HTTP dipakai ulang (keep-alive). Query dan urutannya sama, jadi hasilnya sama.
+- **2b.** Listing dimuat per grup konten di SQL (`DISTINCT ON`, canonical = id terkecil). `monitored` dihitung atas
+  semua salinan. Peta id → canonical memakai kolom kecil saja. Target: RAM puncak Konig dari ±4,2 GB menjadi
+  <1 GB, dan waktu muat jauh turun.
+- **2c.** Buyer yang tidak monitored hanya mengumpulkan kandidat listing monitored. Listing lain toh dibuang di
+  `matcher.py:223`. Urutan dan nilai `candidate_rows` untuk pasangan yang lolos tetap sama.
+- **2d.** Indeks payload `transaction_type` di Qdrant (filter jual/sewa sekarang membaca payload dari disk). Ini
+  bisa sedikit mengubah hasil perkiraan HNSW, jadi diukur terpisah dan diaktifkan sendiri.
+
+### Langkah 3: matching inkremental
+
+Tabel baru (additive, dibuat oleh `schema.sql`; kode memeriksa tabelnya ada sebelum dipakai, karena
+`ensure_schema` bisa terlewat saat tabel terkunci):
+
+- `xm.matching_state(company_id PK, watermark_at, fingerprint, buyer_docs, listing_docs, last_full_at,
+  last_incremental_at, mode)`.
+- `xm.matching_hits(company_id, buyer_id, category, position, recorded_at, hits jsonb)`: urutan hit Qdrant per
+  buyer canonical per kategori dari run terakhir (±8.500 baris untuk Konig). Hanya ditulis kalau flag tidak `off`.
+
+Fingerprint (kalau berubah → hitung penuh) berisi hash dari:
+- baris `match_settings`;
+- `matching_mode`, `search_terms`, `analysis_from`;
+- daftar nomor watchlist;
+- tabel lokasi;
+- glossary;
+- awal analysis window (berubah tiap awal bulan);
+- versi kode matching (hash `matcher.py`, `matching_rules.py`, `location_index.py`, `embedding.py`,
+  `matching_scope.py`);
+- flag `reprocess_pending`.
+
+Alur satu upload (`source='import'`):
+1. Ambil lock perusahaan yang sama seperti sekarang. Muat universe (versi langkah 2b), lalu hitung canonical dan
+   monitored per grup.
+2. Pakai hitung penuh kalau salah satu berlaku:
+   - belum ada state;
+   - fingerprint beda;
+   - jumlah dokumen ≠ jumlah lama + dokumen baru (tanda ada perubahan di luar upload);
+   - grup kotor > 20%;
+   - tabel baru belum ada.
+3. Grup kotor = grup yang punya dokumen dengan `created_at > watermark_at`. Ini mencakup grup baru, salinan baru,
+   canonical berganti dan monitored berubah.
+4. Hitung ulang:
+   - **R1.** Buyer kotor × semua listing: kode per-buyer yang sama persis, termasuk query Qdrant. Hit barunya
+     dicatat.
+   - **R2.** Buyer bersih × listing kotor: kode per-buyer yang sama, tapi indeks listing hanya berisi listing kotor.
+     Hasil Qdrant diganti hit yang tercatat (dipetakan ke canonical sekarang, urutan sama). Salinan baru dari grup
+     kotor dihitung cosine-nya secara lokal dan disisipkan ke daftar top-50 yang tercatat.
+   - **R3.** Buyer bersih × listing bersih: baris lama dipertahankan.
+5. Mode `on`: hapus baris lama milik grup kotor, insert baris baru. Mode `shadow`: hitung penuh tetap jadi hasil
+   resmi seperti sekarang. Hasil inkremental dihitung di memori lalu dibandingkan, dan ringkasan selisihnya dicatat
+   di `audit_events` (`incremental_shadow`) dan log.
+6. Langkah penutup tetap sama dan tetap atas seluruh perusahaan: `refresh_workspace_cache`, `log_matches` (history
+   "new match" tetap benar), `snapshot_stock`, dan audit dengan jumlah total pasangan. Watermark dan state ditulis
+   di transaksi yang sama.
+
+Reprocess, perubahan setting dan job maintenance tetap selalu hitung penuh.
+
+### Langkah 4: antrian worker per perusahaan
+
+- Klaim job memakai lease per perusahaan (session advisory lock, seed baru). Job milik perusahaan yang sedang
+  diproses dilewati. Urutan FIFO per perusahaan dan maintenance-sebelum-import tetap.
+- Saat start, worker hanya mengembalikan job `processing` ke antrian kalau lease perusahaannya bebas. Sekarang
+  worker kedua akan mengambil alih job yang sedang jalan.
+- `XM_WORKER_LANES=2` menjalankan 2 jalur (thread) di satu proses. Thread AI Review dan pembersihan file hanya
+  jalan sekali.
+- Default `1` = persis seperti sekarang. Tidak perlu perubahan PM2 di server.
+
+### Langkah 5: hitung penuh terjadwal
+
+Saat inkremental `on`, worker menjadwalkan satu hitung penuh (tanpa reindex) di jam sepi (01:00–05:00 WIB) kalau
+sejak hitung penuh terakhir sudah ada run inkremental. Selisih kecil dari Qdrant ikut bersih setiap malam.
+
+## 4. Perkiraan hasil
+
+| Situasi | Sekarang | Setelah Fase 1 |
+|---|---|---|
+| Upload Konig, tahap match | 39–57 menit (prod) | perkiraan 1–3 menit (R1 ±50 buyer dengan Qdrant, R2 ±7.300 buyer × ±700 listing kotor tanpa Qdrant), ditambah tahap finish ±1 menit |
+| Upload RayWhite | ±2,5–3 menit | <1 menit |
+| Reprocess / hitung penuh Konig | ±40 menit (laptop) | target <15 menit dengan langkah 2 |
+| RayWhite menunggu di belakang Konig | rata-rata 47 menit, maksimal 5 jam | menit (langkah 3 + 4) |
+| RAM puncak hitung penuh Konig | ±4,2 GB | <1 GB |
+
+## 5. Rollout ke production
+
+1. Deploy kode dengan semua flag mati, yang berarti perilaku sama persis. Tabel baru dibuat otomatis dan kosong.
+2. Nyalakan `XM_MATCHING_FAST=1` setelah alat uji membuktikan hasilnya identik di data lokal.
+3. Nyalakan `XM_INCREMENTAL_MATCHING=shadow` beberapa hari. Setiap upload tetap memakai hitung penuh, sambil mencatat
+   selisih inkremental. Cek `audit_events` `incremental_shadow`.
+4. Kalau selisihnya nol atau hanya jenis yang terdokumentasi, ganti ke `on`.
+5. `XM_WORKER_LANES=2` kapan saja setelah langkah 1.
+
+**Rollback:** matikan flag lalu restart worker. Tabel baru boleh dibiarkan, karena tidak dibaca saat flag mati.
+
+## 6. Risiko dan penangkalnya
+
+| Risiko | Penangkal |
+|---|---|
+| Inkremental melewatkan perubahan yang tidak lewat upload | Fingerprint + cek jumlah dokumen + Reprocess selalu penuh + hitung penuh malam |
+| DDL tabel baru terlewat saat deploy (tabel terkunci) | Kode cek tabel ada; kalau belum, pakai hitung penuh |
+| Selisih skor semantic dari Qdrant | Shadow mode mengukurnya di production; hitung penuh malam membersihkannya |
+| Dua lane saling ganggu CPU | Default 1 lane; lane kedua hanya mengambil perusahaan lain |
+| History "new match" salah | `log_matches` tetap membaca seluruh `group_matches`, sama seperti sekarang |
+
+## 7. Pembagian kerja
+
+Opus mengatur dan me-review. Agent Sonnet (effort high) mengerjakan langkah 1, 2 dan 4 paralel di worktree
+terpisah, lalu langkah 3 setelah langkah 2 masuk. Sesudahnya agent lain menjalankan replay data asli dan review
+adversarial.
