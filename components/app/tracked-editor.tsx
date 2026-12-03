@@ -12,7 +12,7 @@ import { useMemo, useState } from 'react';
 import { Button, Description, Input, Label, Modal, TextArea, TextField, toast, type useOverlayState } from '@heroui/react';
 import { ClipboardPaste, FileSpreadsheet, Pencil, Plus, SlidersHorizontal, Trash2, UserRound } from 'lucide-react';
 import { Collapsible, ConfirmDialog, EmptyState, Notice } from '@/components/app/primitives';
-import { PreferenceModal, preferenceSummary } from '@/components/app/sales-preference';
+import { hasPreference, PreferenceModal, preferenceSummary } from '@/components/app/sales-preference';
 import { useSaveNotice } from '@/components/settings/reprocess-banner';
 import { WatchlistImport } from '@/components/settings/watchlist-import';
 import { errorMessage, query } from '@/lib/api';
@@ -152,7 +152,7 @@ export function TrackedManager({ items, maxTracked = DEFAULT_MAX, canEdit, compa
           try {
             onChange(await api.put<StockOverview>('/stock/tracked/preferences', { phone: preferItem.phone, preferences }));
             const name = salesName(preferItem);
-            announce(Object.values(preferences).some((value) => value != null) ? `${name}: preference saved` : `${name} follows the company setting`, false);
+            announce(hasPreference(preferences) ? `${name}: preference saved` : `${name} follows the company setting`, false);
             setPreferring(null);
             return true;
           } catch (reason) { toast.danger(errorMessage(reason, 'The preference could not be saved. Please try again.')); return false; } finally { setBusy(''); }

@@ -9,19 +9,26 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ai_review import EXTERNAL_MODEL, EXTERNAL_MODEL_LABEL, input_hash, prompt_text
+from ai_review import (EXTERNAL_MODEL, EXTERNAL_MODEL_LABEL, batch_label, input_hash, parsed_hints, prompt_text, system_prompt,
+                       sales_batches)
 from auth import current_user
 from company import company_row
 from db import connect
 from export_all import person_key
 from matching_scope import match_pair_scope
+from review_context import Knowledge, knowledge_text, row_phones
 from tenant import workspace_id
 from workspace_cache import group_title, grouping
 
 router = APIRouter(prefix='/ai/external-batches', tags=['External AI Review'])
 MAX_PAIRS = 200
 PAIR_NAMESPACE = uuid5(NAMESPACE_URL, 'property-autoaudit/ai-review/pair')
-PROMPT_VERSION = 'external-v1'
+# external-v2: every candidate carries the company knowledge of its pair (the structured ``knowledge`` dict and the
+# rendered COMPANY KNOWLEDGE ``knowledge_text`` that text-model runs send: tolerances, places, distances, radius,
+# glossary, sales strict mode), and the pairs of each sales number with an AI Review preference get their own batch with
+# that sales number's rules and custom prompt. Fields are additive; external-v1 batches stay readable and importable.
+PROMPT_VERSION = 'external-v2'
+LEGACY_PROMPT_VERSION = 'external-v1'
 
 
 class ExternalBatchRequest(BaseModel):
@@ -41,12 +48,36 @@ class ExternalCandidate(BaseModel):
     engine_score: float
     engine_status: Literal['hot', 'warm', 'custom']
     engine_explanation: list[str]
+    knowledge: dict | None = Field(default=None, description='Company knowledge of the pair (external-v2), as text-model runs use it.')
+    knowledge_text: str | None = Field(default=None, description='The rendered COMPANY KNOWLEDGE block of the pair (external-v2).')
+
+
+class ExternalSales(BaseModel):
+    phone: str
+    label: str | None = None
+    tolerances: dict[str, float]
+    strict_location: bool
+    strict_size: bool
+    custom_prompt: str | None = None
+    rules: str = Field(description='Text to add after the standard prompt for every pair of this batch.')
+
+
+class ExternalBatchRef(BaseModel):
+    batch_id: UUID
+    label: str
+    sales_phone: str | None = None
+    pairs: int
 
 
 class ExternalBatch(BaseModel):
     batch_id: UUID
     created_at: datetime
     candidates: list[ExternalCandidate]
+    prompt_version: str = LEGACY_PROMPT_VERSION
+    system_prompt: str | None = Field(default=None, description='The standard AI Review prompt (external-v2).')
+    label: str | None = Field(default=None, description='"Company setting" or "Sales <name>" when the request was split.')
+    sales: ExternalSales | None = Field(default=None, description='The sales number of this batch and its rules; null = company setting.')
+    batches: list[ExternalBatchRef] | None = Field(default=None, description='Every batch of the same request when it was split per sales.')
 
 
 class ExternalDecision(BaseModel):
@@ -118,9 +149,16 @@ def _sales_labels(conn, rows):
     """, ([row['listing_document_id'] for row in rows],)).fetchall()}
 
 
+def _documents(conn, rows):
+    ids = list({row[f'{side}_document_id'] for row in rows for side in ('buyer', 'listing')})
+    return {row['id']: row for row in conn.execute(
+        "SELECT * FROM xm.documents WHERE company_id=current_setting('xm.workspace_id') AND id=ANY(%s::uuid[])", (ids,)).fetchall()}
+
+
 def _snapshot(conn, rows, group_by):
     company = workspace_id()
     sales = _sales_labels(conn, rows) if group_by == 'sales' else {}
+    knowledge, documents = Knowledge(conn), _documents(conn, rows)
     snapshots = []
     for row in rows:
         buyer, listing = str(row['buyer_entity_id']), str(row['listing_entity_id'])
@@ -133,6 +171,9 @@ def _snapshot(conn, rows, group_by):
                                         ('raw_text', 'normalized_text', 'segment_count', 'segment_text')})
             for side in ('buyer', 'listing')
         }
+        buyer_doc, listing_doc = documents.get(row['buyer_document_id'], {}), documents.get(row['listing_document_id'], {})
+        facts = knowledge.for_pair(texts['buyer_text'], texts['listing_text'], list(row['explanation'] or []),
+                                   parsed_hints(buyer_doc), row_phones(buyer_doc), row_phones(listing_doc))
         snapshots.append({
             'pair_id': str(uuid5(PAIR_NAMESPACE, identity)),
             'buyer_entity_id': buyer,
@@ -147,12 +188,14 @@ def _snapshot(conn, rows, group_by):
             'engine_status': row['status'],
             'engine_explanation': row['explanation'],
             **texts,
+            'knowledge': json.loads(json.dumps(facts, default=str)),
+            'knowledge_text': knowledge_text(facts),
         })
     return snapshots
 
 
 def _batch_row(conn, batch_id, *, lock=False):
-    query = """SELECT id,created_at,group_by,candidates,imported_hash FROM xm.ai_external_batches
+    query = """SELECT id,created_at,group_by,candidates,imported_hash,prompt_version,batch_group,sales FROM xm.ai_external_batches
               WHERE id=%s AND company_id=current_setting('xm.workspace_id')"""
     row = conn.execute(query + (' FOR UPDATE' if lock else ''), (batch_id,)).fetchone()
     if not row:
@@ -160,8 +203,19 @@ def _batch_row(conn, batch_id, *, lock=False):
     return row
 
 
-def _batch_response(row):
-    return ExternalBatch(batch_id=row['id'], created_at=row['created_at'], candidates=row['candidates'])
+def _batch_response(conn, row):
+    if not row.get('prompt_version'):  # external-v1: the original snapshot only
+        return ExternalBatch(batch_id=row['id'], created_at=row['created_at'], candidates=row['candidates'])
+    batches = None
+    if row.get('batch_group'):
+        batches = [ExternalBatchRef(batch_id=ref['id'], label=batch_label(ref['sales']), pairs=ref['pairs'],
+                                    sales_phone=(ref['sales'] or {}).get('phone'))
+                   for ref in conn.execute("""SELECT id,sales,jsonb_array_length(candidates) AS pairs FROM xm.ai_external_batches
+                     WHERE company_id=current_setting('xm.workspace_id') AND batch_group=%s ORDER BY created_at,sales IS NOT NULL,id""",
+                     (row['batch_group'],)).fetchall()]
+    return ExternalBatch(batch_id=row['id'], created_at=row['created_at'], candidates=row['candidates'],
+                         prompt_version=row['prompt_version'], system_prompt=system_prompt(),
+                         label=batch_label(row['sales']) if row.get('batch_group') else None, sales=row['sales'], batches=batches)
 
 
 @router.post('', status_code=201, response_model=ExternalBatch)
@@ -169,7 +223,10 @@ def create_external_batch(payload: ExternalBatchRequest):
     """Save a JSON snapshot of up to 200 distinct ready buyer–listing pairs ranked by engine score.
 
     Pair IDs are stable for the same company and entities across exports. The response
-    contains the pair texts, public IDs, engine statuses, scores and explanations.
+    contains the pair texts, public IDs, engine statuses, scores and explanations, and (external-v2)
+    each pair's company knowledge. When pairs belong to a sales number with an AI Review preference,
+    those pairs are saved as a separate batch per sales number with its rules and custom prompt; the
+    response is the first batch and ``batches`` lists them all (read the others by their ID).
     """
     with connect() as conn:
         rows = _candidate_rows(conn, payload.limit)
@@ -177,19 +234,30 @@ def create_external_batch(payload: ExternalBatchRequest):
             raise HTTPException(400, 'No ready matches to export.')
         group_by = company_row(conn)['listing_group_by'] or 'sender'
         candidates = _snapshot(conn, rows, group_by)
-        row = conn.execute("""
-            INSERT INTO xm.ai_external_batches(id,company_id,group_by,candidates)
-            VALUES(%s,current_setting('xm.workspace_id'),%s,%s)
-            RETURNING id,created_at,candidates
-        """, (uuid4(), group_by, Jsonb(candidates))).fetchone()
-        return _batch_response(row)
+        batches = sales_batches(conn, [{'hints': {'knowledge': candidate['knowledge']}, 'candidate': candidate}
+                                       for candidate in candidates])
+        for candidate in candidates:  # the batch's ``sales`` names the number; the pair texts and knowledge never do
+            tolerances = candidate['knowledge'].get('tolerances') or {}
+            tolerances.pop('phone', None)
+            tolerances.pop('review_instructions', None)  # up to 4000 characters, already in the batch's sales.custom_prompt and rules
+        group = uuid4() if len(batches) > 1 or batches[0][0] else None
+        first = None
+        for index, (sales, part) in enumerate(batches):
+            row = conn.execute("""
+                INSERT INTO xm.ai_external_batches(id,company_id,group_by,candidates,prompt_version,batch_group,sales,created_at)
+                VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,clock_timestamp())
+                RETURNING id,created_at,candidates,prompt_version,batch_group,sales
+            """, (group if index == 0 and group else uuid4(), group_by, Jsonb([item['candidate'] for item in part]),
+                  PROMPT_VERSION, group, Jsonb(sales) if sales else None)).fetchone()
+            first = first or row
+        return _batch_response(conn, first)
 
 
 @router.get('/{batch_id}', response_model=ExternalBatch)
 def get_external_batch(batch_id: UUID):
     """Read the original JSON snapshot for an external review batch in the active company."""
     with connect() as conn:
-        return _batch_response(_batch_row(conn, batch_id))
+        return _batch_response(conn, _batch_row(conn, batch_id))
 
 
 @router.get('/{batch_id}/download', response_class=Response,
@@ -222,10 +290,13 @@ def _save_external_run(conn, batch, results, user_id):
         'max_pairs': len(candidates),
         'credits_charged': 0,
     }
+    if batch.get('batch_group'):
+        payload.update({'batch_group': str(batch['batch_group']), 'batch_label': batch_label(batch['sales']), 'sales_batch': batch['sales']})
+    version = batch.get('prompt_version') or LEGACY_PROMPT_VERSION
     conn.execute("""
         INSERT INTO xm.ai_review_runs(id,company_id,created_by,model,prompt_version,group_by,payload,status,started_at,finished_at)
         VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,'completed',now(),now())
-    """, (batch_id, user_id, EXTERNAL_MODEL, PROMPT_VERSION, batch['group_by'], Jsonb(payload)))
+    """, (batch_id, user_id, EXTERNAL_MODEL, version, batch['group_by'], Jsonb(payload)))
     records = []
     for position, pair in enumerate(candidates):
         result = results[pair['pair_id']]
@@ -234,8 +305,9 @@ def _save_external_run(conn, batch, results, user_id):
             pair['listing_entity_id'], pair['buyer_entity_id'], pair['buyer_entity_id'], pair['listing_entity_id'],
             pair['listing_public_id'], pair['buyer_public_id'], pair['group_key'], pair['group_title'],
             pair['engine_status'], pair['engine_score'], Jsonb(pair['engine_explanation']), pair['buyer_text'],
-            pair['listing_text'], EXTERNAL_MODEL, PROMPT_VERSION, input_hash(pair['buyer_text'], pair['listing_text']),
+            pair['listing_text'], EXTERNAL_MODEL, version, input_hash(pair['buyer_text'], pair['listing_text']),
             result.decision, result.confidence, Jsonb(result.reasons),
+            Jsonb({'knowledge': pair['knowledge']} if pair.get('knowledge') else {}),
         ))
     with conn.cursor() as cursor:
         cursor.executemany("""
@@ -243,9 +315,9 @@ def _save_external_run(conn, batch, results, user_id):
               run_id,company_id,position,direction,source_document_id,target_document_id,
               source_entity_id,target_entity_id,buyer_entity_id,listing_entity_id,
               source_public_id,target_public_id,group_key,group_title,engine_status,engine_score,engine_explanation,
-              buyer_text,listing_text,model,prompt_version,input_hash,status,decision,confidence,reasons,reviewed_at
+              buyer_text,listing_text,model,prompt_version,input_hash,status,decision,confidence,reasons,hints,reviewed_at
             ) VALUES(%s,current_setting('xm.workspace_id'),%s,'property',%s,%s,
-              %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'done',%s,%s,%s,now())
+              %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'done',%s,%s,%s,%s,now())
         """, records)
 
 

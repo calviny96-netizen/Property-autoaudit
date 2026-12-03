@@ -1,10 +1,14 @@
 """COMPANY KNOWLEDGE of an AI Review pair: location table, distances, radius, glossary and tolerances (no database, no LLM)."""
+import hashlib
+import os
 import re
 import unittest
+from unittest.mock import MagicMock, patch
 
 import ai_review
 from location_index import LocationIndex, parse_table
-from review_context import Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, tolerance_values
+from review_context import (Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
+                            tolerance_values)
 from test_location_index import table
 
 FIXTURE = table([[1, 'Aang Home', 'aang', 'Jember Raya', 'Royal City (1.1); Pajajaran Cluster (3.9)'],
@@ -116,7 +120,7 @@ class ToleranceTests(unittest.TestCase):
         tolerance = item.for_pair('Cari rumah aang 2 M', 'Dijual rumah Royal City 2,3 M', [], {})['tolerances']
         self.assertEqual(tolerance, {'price_up_pct': 20.0, 'land_down_pct': 12.0, 'land_up_pct': 15.0, 'building_down_pct': 18.0,
                                      'building_up_pct': 18.0, 'hot_floor_pct': 80.0, 'source': 'company', 'phone': None})
-        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v5')
+        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v6')
 
     def test_buyer_sales_first_then_listing_sales_and_unset_fields_follow_the_company(self):
         item = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}, self.LISTING_SALES: {'price_up_pct': 10.0, 'land_down_pct': 5.0}})
@@ -145,6 +149,155 @@ class ToleranceTests(unittest.TestCase):
         self.assertEqual(ai_review.input_hash(buyer, listing, tolerance_values(facts)), ai_review.input_hash(buyer, listing, tolerance_values(same)))
         self.assertIsNone(tolerance_values({'buyer_places': []}))
         self.assertEqual(ai_review.input_hash(buyer, listing, None), ai_review.input_hash(buyer, listing))
+
+
+class StrictModeTests(unittest.TestCase):
+    """Prompt review-v6: the strict mode of a watchlist sales number (strict location, strict size, instructions)."""
+    BUYER_SALES, LISTING_SALES = '628165445606', '6282222222222'
+    BUYER, LISTING = 'Cari tanah Sidoarjo LT 1000, budget 5 M', 'Dijual tanah Kota Batu LT 12.000, 4,5 M'
+
+    def item(self, facts, custom=''):
+        return {'direction': 'buyer', 'buyer_text': self.BUYER, 'listing_text': self.LISTING, 'custom_prompt': custom,
+                'hints': {'buyer': {}, 'listing': {}, 'explanation': [], 'knowledge': facts}}
+
+    def test_strict_row_only_keeps_what_is_on(self):
+        self.assertEqual(strict_preferences({'strict_location': False, 'strict_size': False, 'review_instructions': '  '}), {})
+        self.assertEqual(strict_preferences({'strict_location': True, 'strict_size': None, 'review_instructions': ' Hanya Sidoarjo '}),
+                         {'strict_location': True, 'review_instructions': 'Hanya Sidoarjo'})
+
+    def test_flags_follow_the_chosen_sales_buyer_first(self):
+        item = knowledge(preferences={self.BUYER_SALES: {'strict_location': True, 'strict_size': True, 'review_instructions': 'Exact only'},
+                                      self.LISTING_SALES: {'price_up_pct': 10.0}})
+        buyer = item.tolerance_for([self.BUYER_SALES], [self.LISTING_SALES])
+        self.assertEqual((buyer['source'], buyer['strict_location'], buyer['strict_size'], buyer['review_instructions'], buyer['price_up_pct']),
+                         ('buyer_sales', True, True, 'Exact only', 15.0))
+        listing = item.tolerance_for(['6283333333333'], [self.LISTING_SALES])  # the listing's sales has no strict mode
+        self.assertEqual(listing['source'], 'listing_sales')
+        self.assertFalse(set(listing) & {'strict_location', 'strict_size', 'review_instructions'})
+        via_listing = knowledge(preferences={self.LISTING_SALES: {'strict_size': True}}).tolerance_for([], [self.LISTING_SALES])
+        self.assertEqual((via_listing['source'], via_listing['strict_size']), ('listing_sales', True))
+
+    def test_knowledge_lines_and_cache_key(self):
+        strict = knowledge(preferences={self.BUYER_SALES: {'strict_location': True, 'strict_size': True}}).for_pair(
+            self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        lines = knowledge_text(strict).splitlines()
+        self.assertIn("Strict location: yes (preference of the buyer's sales): only the city/regency the buyer named; inside it, only the named area "
+                      'or a nearby cluster within the company radius', lines)
+        # Strict mode comes on top of the company knowledge, never in place of it.
+        self.assertIn('Tolerances (preference of the buyer', '\n'.join(lines))
+        self.assertTrue(lines[0].startswith('COMPANY KNOWLEDGE'))
+        self.assertIn("Strict size: yes (preference of the buyer's sales): a single number is a target; the tolerance applies below and above it", lines)
+        self.assertNotIn(self.BUYER_SALES, '\n'.join(lines))
+        plain = knowledge().for_pair(self.BUYER, self.LISTING, [], {})
+        self.assertNotIn('Strict', knowledge_text(plain))
+        # Without strict mode the key is the review-v5 one; each switch and the instructions change it.
+        self.assertEqual(set(tolerance_values(plain)), {'price_up_pct', 'land_down_pct', 'land_up_pct', 'building_down_pct', 'building_up_pct', 'hot_floor_pct'})
+        hashes = {ai_review.input_hash(self.BUYER, self.LISTING, tolerance_values(plain))}
+        for prefs in ({'strict_location': True}, {'strict_size': True}, {'review_instructions': 'Exact only'},
+                      {'strict_location': True, 'strict_size': True}):
+            facts = knowledge(preferences={self.BUYER_SALES: prefs}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+            hashes.add(ai_review.input_hash(self.BUYER, self.LISTING, tolerance_values(facts)))
+        self.assertEqual(len(hashes), 5)
+
+    def test_size_cap_without_a_maximum_for_every_pair(self):
+        # Owner decision (3 December 2026, all sales): without a stated maximum the "above" tolerance caps the size.
+        prompt = ai_review.SYSTEM_PROMPT
+        self.assertNotIn('is fine unless the buyer set a maximum', prompt)
+        for rule in ('when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance',
+                     'land up for LT, building up for LB; 15 % when no tolerance is given', '"LT 1000" or "min LT 1000" allows at most 1150 m2',
+                     'A listing larger than the cap is a reject', 'give the cap in the reasons', 'or above the size cap',
+                     'An approximate size ("± 1000 m"', 'by no more than the land or building tolerance'):
+            self.assertIn(rule, prompt)
+        text = knowledge_text(knowledge().for_pair(self.BUYER, self.LISTING, [], {}))
+        self.assertIn('land area down to 15 % below a stated minimum and up to 15 % above a stated maximum, or above the stated size when there is no maximum', text)
+
+    def test_system_prompt_without_strict_mode_has_no_sales_rules(self):
+        plain = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        for facts in (plain, None, {'buyer_places': []}):  # tolerances only, older runs without knowledge or tolerances
+            self.assertEqual(ai_review.system_text(self.item(facts)), ai_review.SYSTEM_PROMPT)
+        self.assertEqual(ai_review.messages_for(self.item(plain))[0]['content'], ai_review.SYSTEM_PROMPT)
+        for line in ('Sales strict mode', '- Strict location:', '- Strict size:', 'Custom AI Review prompt for this sales'):
+            self.assertNotIn(line, ai_review.system_text(self.item(plain, 'Cek SHM')))
+        self.assertEqual(ai_review.system_text(self.item(plain, 'Cek SHM')), ai_review.SYSTEM_PROMPT + '\n\nAdditional review instructions:\nCek SHM')
+
+    def test_system_prompt_with_strict_mode(self):
+        both = knowledge(preferences={self.BUYER_SALES: {'strict_location': True, 'strict_size': True, 'review_instructions': 'Jangan tawarkan luar Sidoarjo'}})
+        system = ai_review.system_text(self.item(both.for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], []), 'Cek SHM'))
+        self.assertTrue(system.startswith(ai_review.SYSTEM_PROMPT + '\n\nSales strict mode.'))
+        for rule in ('Kota Batu, Malang, Pasuruan or Mojokerto for a buyer who asked for Sidoarjo', 'come on top of COMPANY KNOWLEDGE',
+                     'another cluster fits only when COMPANY KNOWLEDGE says it is a nearby alternative within the company radius',
+                     'farther than the company radius, or whose place the location table does not establish',
+                     '"bisa luar …", "atau dekat …", "tidak harus …"', '"LT 1000" allows 850 to 1150 m2',
+                     'A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance',
+                     '"min X" allows X minus the "below" tolerance up to X plus the "above" tolerance'):
+            self.assertIn(rule, system)
+        self.assertNotIn('50 %', system)
+        # Order: strict rules, the run's additional instructions, then the custom prompt of this sales.
+        self.assertLess(system.index('- Strict size:'), system.index('Additional review instructions:\nCek SHM'))
+        self.assertLess(system.index('Additional review instructions:'), system.index('Custom AI Review prompt for this sales:\nJangan tawarkan luar Sidoarjo'))
+        self.assertTrue(system.endswith('Jangan tawarkan luar Sidoarjo'))
+        size_only = knowledge(preferences={self.BUYER_SALES: {'strict_size': True}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        text = ai_review.system_text(self.item(size_only))
+        self.assertIn('- Strict size:', text)
+        self.assertNotIn('- Strict location:', text)
+        self.assertNotIn('Custom AI Review prompt', text)
+        notes = knowledge(preferences={self.BUYER_SALES: {'review_instructions': 'Exact only'}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        self.assertEqual(ai_review.system_text(self.item(notes)), ai_review.SYSTEM_PROMPT + '\n\nCustom AI Review prompt for this sales:\nExact only')
+        long_prompt = 'x' * 4000
+        custom = knowledge(preferences={self.BUYER_SALES: {'review_instructions': long_prompt}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        self.assertTrue(ai_review.system_text(self.item(custom)).endswith(long_prompt))
+
+
+class PromptRollbackTests(unittest.TestCase):
+    """XM_AI_REVIEW_PROMPT=review-v5 switches back to the review-v5 prompt without a deploy."""
+    SALES = '628165445606'
+    BUYER, LISTING = 'Cari tanah Sidoarjo LT 1000', 'Dijual tanah Kota Batu LT 12.000'
+    V5_PROMPT_SHA = '2f67b9522f430cf1aed14c6e0d5da477997de9b17d9411398c114a9198702b55'  # review-v5 SYSTEM_PROMPT on main
+
+    def test_default_is_review_v6(self):
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
+            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v6', ai_review.SYSTEM_PROMPT))
+            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v6')
+
+    def test_review_v5_switch(self):
+        prefs = {self.SALES: {'price_up_pct': 20.0, 'strict_location': True, 'strict_size': True, 'review_instructions': 'Exact only'}}
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            self.assertEqual(hashlib.sha256(ai_review.system_prompt().encode()).hexdigest(), self.V5_PROMPT_SHA)
+            self.assertEqual(ai_review.active_prompt_version(), 'review-v5')
+            facts = knowledge(preferences=prefs).for_pair(self.BUYER, self.LISTING, [], {}, [self.SALES], [])
+            text = knowledge_text(facts)
+            self.assertNotIn('Strict', text)
+            self.assertNotIn('when there is no maximum', text)
+            self.assertIn("Tolerances (preference of the buyer's sales): price up to 20 %", text)
+            item = {'direction': 'buyer', 'buyer_text': self.BUYER, 'listing_text': self.LISTING, 'custom_prompt': '',
+                    'hints': {'buyer': {}, 'listing': {}, 'explanation': [], 'knowledge': facts}}
+            self.assertEqual(ai_review.system_text(item), ai_review.SYSTEM_PROMPT_V5)
+            # Same cache key as review-v5 had for these tolerances.
+            self.assertEqual(set(tolerance_values(facts)), {'price_up_pct', 'land_down_pct', 'land_up_pct', 'building_down_pct', 'building_up_pct', 'hot_floor_pct'})
+            self.assertEqual(ai_review.sales_batches(MagicMock(), [item]), [(None, [item])])  # no split per sales
+
+    def test_review_v5_ignores_a_sales_that_has_only_strict_mode(self):
+        # Exact rollback: a number with only a strict mode or a custom prompt is no preference in review-v5, so the
+        # listing's sales tolerances (or the company's) apply as they did before review-v6.
+        rows = [{'phone': '083', 'strict_size': True, 'review_instructions': 'x', 'price_up_pct': None, 'land_down_pct': None,
+                 'land_up_pct': None, 'building_down_pct': None, 'building_up_pct': None, 'strict_location': False},
+                {'phone': '082', 'strict_size': False, 'review_instructions': None, 'price_up_pct': None, 'land_down_pct': None,
+                 'land_up_pct': 5, 'building_down_pct': None, 'building_up_pct': None, 'strict_location': True}]
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = rows
+        self.assertEqual(sales_preferences(conn, 'c'), {'083': {'strict_size': True, 'review_instructions': 'x'},
+                                                         '082': {'land_up_pct': 5.0, 'strict_location': True}})
+        legacy = sales_preferences(conn, 'c', strict=False)
+        self.assertEqual(legacy, {'082': {'land_up_pct': 5.0}})
+        tolerance = knowledge(preferences=legacy).tolerance_for(['083'], ['082'])
+        self.assertEqual((tolerance['land_up_pct'], tolerance['source'], tolerance['phone']), (5.0, 'listing_sales', '082'))
+
+    def test_review_v5_token_estimate_uses_the_shorter_prompt(self):
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            legacy = ai_review.system_tokens()
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
+            self.assertEqual(ai_review.system_tokens(), ai_review.SYSTEM_TOKENS)
+        self.assertLess(legacy, ai_review.SYSTEM_TOKENS)
 
 
 if __name__ == '__main__':

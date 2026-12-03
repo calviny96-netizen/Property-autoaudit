@@ -34,7 +34,7 @@ from company import MatchingFilterDefaults, company_row
 from db import connect
 from parser import clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
-from review_context import Knowledge, knowledge_text, row_phones, tolerance_values
+from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, prompt_choice, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
 
 router = APIRouter(prefix='/ai')
@@ -49,7 +49,15 @@ router = APIRouter(prefix='/ai')
 # silence although the listing's name showed a housing estate, another city offered as an alternative, a use the listing
 # cannot serve (office in a perumahan, daily villa vs yearly lease), and "DM (7,5)" prices left unread. New point 3
 # (exclusions), use in point 2, unit-less prices in point 5, and a reason that admits a failure must end in "reject".
-PROMPT_VERSION = 'review-v5'
+# review-v6: per-sales strict mode (Sales watchlist → Edit preference). A sales number that needs exact matches gets the
+# strict location / strict size rules and its own instructions appended to the system prompt of its pairs only (the buyer's
+# sales first, as for the tolerances); they are part of the cache key. The sales number's custom prompt follows the run's
+# additional instructions. For every pair, point 6 now caps sizes when the buyer states no maximum: the largest size the
+# buyer named plus the "above" tolerance (owner decision 3 December 2026: "LT 1000" must never get LT 12.000).
+# XM_AI_REVIEW_PROMPT=review-v5 on the API and worker switches back to the review-v5 prompt without a deploy (restart
+# them); review-v6 is the default. See prompt_choice in review_context.
+PROMPT_VERSION = 'review-v6'
+LEGACY_PROMPT_VERSION = 'review-v5'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
 EXTERNAL_MODEL_LABEL = 'External AI Review'
@@ -251,7 +259,7 @@ def is_decision_model(model):
 
 
 def prompt_version_for(model):
-    return DECISION_PROMPT_VERSION if is_decision_model(model) else PROMPT_VERSION
+    return DECISION_PROMPT_VERSION if is_decision_model(model) else active_prompt_version()
 
 
 def model_label(model):
@@ -346,7 +354,7 @@ Check in this order (a clear failure on an earlier point is enough to reject):
 4. Area, at the level the buyer named it: a city or regency (Surabaya, Sidoarjo, Gresik, Malang, Kota Batu, Tangerang …), a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A listing in another city or regency than the one the buyer named is a reject, never a "Need buyer approval" alternative. When the buyer names no area at all, any area fits: the area is not a failure. A cluster inside the named region or development fits. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. COMPANY KNOWLEDGE comes from the company's own location table: trust its places, developments and distances over your own guesses. A nearby alternative (another cluster within the company radius, as COMPANY KNOWLEDGE states) fits when the buyer does not insist on the location and did not exclude it: judge the other points normally, give the distance in the reasons, and add the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". When the buyer names a region and then areas inside it ("Sby Timur: Klampis, Manyar, dll", "Surabaya Barat Darmo Permai, Wiyung"), those areas are preferences: a listing elsewhere in the same region fits, with the issue "Need buyer approval: lokasi <listing area> di luar area yang disebut buyer", unless the buyer insists on the location or excluded it. When the buyer asked only for a specific cluster or development (no region), another cluster that COMPANY KNOWLEDGE does not call nearby does not fit; when the buyer insists on the location, no other cluster fits. When the listing names only a wider area that contains the buyer's street or cluster (listing "Rungkut", buyer "Rungkut Asri Timur"; listing "Pakuwon City", buyer a Pakuwon City cluster), recommend and add an issue to confirm the address. When the listing text itself names the buyer's area ("Suri Mulia, Margomulyo"), the listing is in that area. Obvious misspellings of one place or tower are the same name (Orcad = Orchard, Graha Famili = Graha Family, Darmahusada = Dharmahusada). Being only near a landmark ("dekat X") is not being in X.
 5. Price and budget. "M" / "milyar" / "miliar" = billion rupiah, "jt" / "juta" = million, "rb" = thousand. "1M-an" means about 0.9 to 1.49 billion (likewise "2M-an" about 1.9 to 2.49 billion). "max / maks / under" is a ceiling. The Tolerances line in COMPANY KNOWLEDGE gives the Hot band and how far over the budget is still within reach (15 % when no tolerance is given). A price above the buyer's ceiling by no more than the price tolerance is still within reach: recommend with the issue "Harga <n>% di atas budget, perlu nego". Further above the budget than the price tolerance is a reject. Below the budget is fine; the lower end of a budget range is not a minimum. When the buyer gives no budget ("mengikuti", "menyesuaikan", "bebas", "wajar", or none), the price does not block the pair. A price per m2 (/m2, per meter) must be multiplied by the land area before comparing. For rent compare like with like: per year (/th, /thn, per tahun) versus per month (/bln, per bulan); one year = 12 months. "Nego" does not change the asking price.
    A price written without a unit, such as "DM (7,5) for price", "Harga : DM (575)", "Harga 3,5" or "Sewa 30", still has an amount: read the unit from the listing around it (sale or rent, unit type, LT and LB) and pick the reading that gives a believable Surabaya price, then compare it with the budget like any other price. For a sale, a small number (under about 100, often with a decimal) is miliar and a number in the hundreds is juta: "DM (7,5)" on land of thousands of m2 is Rp 7,5 M, "DM (5,5)" for a building is Rp 5,5 M, "DM (575)" for a house is Rp 575 jt. For a rent without "/bln", the amount is per year in juta: "DM (30)" is Rp 30 jt per year, "DM (150)" is Rp 150 jt per year, "DM (425)" is Rp 425 jt per year; a small decimal number for a large building or land of thousands of m2 is miliar per year ("DM (1,6)" for a 1.600 m2 building is Rp 1,6 M per year). State your reading in the reasons ("DM (7,5) = Rp 7,5 M"). A price over the budget by more than the price tolerance is a reject even when it was written as DM. Only "DM", "hubungi" or "nego" with no number at all is an unknown price.
-6. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies. An approximate size ("± 1000 m", "-/+ 1 ha", "1000 an", "sekitar 500") is the size the buyer needs: far smaller (a 171 m2 house for "± 1000 m") is a reject. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
+6. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2"). An approximate size ("± 1000 m", "-/+ 1 ha", "1000 an", "sekitar 500") is the size the buyer needs: far smaller (a 171 m2 house for "± 1000 m") is a reject. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
 7. Legal status. SHM (freehold) is not Surat Ijo (Surabaya municipal land lease). SHMRS / strata title for apartments. PPJB is a sale agreement, not a certificate. KPR / KPA (mortgage) needs a bankable title (SHM, HGB or SHMRS), not Surat Ijo, Petok D or PPJB only.
 8. Other requirements the buyer states: apartment tower letter (Tower A is not Tower B), floor level (lantai rendah / tinggi), furnishing (kosongan / unfurnished versus furnished / full furnish / semi furnish), building condition ("hitung tanah", rumah tua, hancur = land value only; baru, gress, siap huni, minimalis = good condition), lease length (for example minimal 2 tahun), facing (hadap timur / utara / selatan / barat), bedrooms (KT), bathrooms (KM), carport, road width. Furnishing, building condition, lease length and payment period (bulanan versus tahunan, 1 year versus minimum 2 years) can usually be arranged: a difference goes in issues, not a reject, unless the buyer insists on it (wajib, harus, hanya, tidak mau) and the listing clearly says the opposite. Facing, apartment tower and a minimum bedroom count are hard requirements when the listing clearly contradicts them.
 9. One WhatsApp bubble may contain several properties or requests. Judge only the part you are given and ignore the others.
@@ -354,7 +362,7 @@ Check in this order (a clear failure on an earlier point is enough to reject):
 
 Decisions:
 - "recommend": purpose, unit type, use and area fit (a nearby alternative from COMPANY KNOWLEDGE or another area in the buyer's region counts, with its "Need buyer approval" issue), price and sizes are within reach, nothing the buyer refused is shown, and nothing the buyer insisted on is clearly contradicted. Put every check an agent must still make in issues.
-- "reject": at least one hard requirement is clearly contradicted by the texts (purpose, unit type or a use the listing cannot serve, something the buyer refused, area outside or excluded, another city, price over the budget by more than the price tolerance, a size below the buyer's minimum by more than the size tolerance, a required legal status, tower or unit type, or something else the buyer insisted on). If one of your own reasons says such a requirement fails, the decision is "reject": never recommend with an issue that admits the listing breaks what the buyer insisted on or refused. Likewise, when no reason names a failed requirement, the decision is not "reject".
+- "reject": at least one hard requirement is clearly contradicted by the texts (purpose, unit type or a use the listing cannot serve, something the buyer refused, area outside or excluded, another city, price over the budget by more than the price tolerance, a size below the buyer's minimum by more than the size tolerance or above the size cap, a required legal status, tower or unit type, or something else the buyer insisted on). If one of your own reasons says such a requirement fails, the decision is "reject": never recommend with an issue that admits the listing breaks what the buyer insisted on or refused. Likewise, when no reason names a failed requirement, the decision is not "reject".
 - "unsure": only when purpose, unit type or area cannot be judged from the texts (for example the listing does not say where it is). A requirement the listing does not mention (floors, certificate, condition, furnishing, bedrooms, road width, flooding, facing, golf view, a price shown only as "DM" or "hubungi" with no number) is not a reason for "unsure" or "reject", even when the buyer insists on it: recommend and put the check in issues. Silence in the listing is not a contradiction, but what the listing's own name, address or description shows (point 3) is not silence.
 "confidence" is your probability (0 to 1) that the decision is right.
 
@@ -364,6 +372,46 @@ Answer with ONE JSON object and nothing else:
 - evidence.buyer and evidence.listing: short phrases copied EXACTLY (same spelling) from the buyer text and from the listing text that support the reasons. Do not paraphrase. At most 6 each.
 - issues: short Indonesian notes on what an agent should double-check (may be empty).
 Never invent facts that are not in the texts."""
+
+# The review-v5 text, kept for the XM_AI_REVIEW_PROMPT=review-v5 rollback (a test pins its hash).
+_V6_SIZE_CAP = """Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2")."""
+_V5_SIZE = """A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies."""
+SYSTEM_PROMPT_V5 = SYSTEM_PROMPT.replace(_V6_SIZE_CAP, _V5_SIZE).replace(
+    "a size below the buyer's minimum by more than the size tolerance or above the size cap,",
+    "a size below the buyer's minimum by more than the size tolerance,")
+
+
+def active_prompt_version():
+    return LEGACY_PROMPT_VERSION if prompt_choice() == LEGACY_PROMPT_VERSION else PROMPT_VERSION
+
+
+def system_prompt():
+    """The standard system prompt in use (review-v6, or review-v5 after the rollback switch)."""
+    return SYSTEM_PROMPT_V5 if prompt_choice() == LEGACY_PROMPT_VERSION else SYSTEM_PROMPT
+
+
+# Prompt review-v6: appended to SYSTEM_PROMPT only for a pair whose chosen sales has strict mode on (strict_rules); the
+# COMPANY KNOWLEDGE block then carries the matching "Strict location: yes" / "Strict size: yes" lines.
+STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below come on top of COMPANY KNOWLEDGE (company settings and tolerances, places, distances, company radius and glossary): keep using all of it. They apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
+STRICT_LOCATION_RULE = """- Strict location: the listing must be in the city or regency the buyer named. Another city or regency is always a reject, even when it is close (Kota Batu, Malang, Pasuruan or Mojokerto for a buyer who asked for Sidoarjo). Inside that city or regency, follow COMPANY KNOWLEDGE: the area, district or cluster the buyer named fits; another cluster fits only when COMPANY KNOWLEDGE says it is a nearby alternative within the company radius, with the distance in km in the reasons and the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". A listing farther than the company radius, or whose place the location table does not establish and that is not clearly inside the area the buyer named, is a reject (not "Need buyer approval", not "unsure"). Another area of the same region is not enough on its own. Areas the buyer explicitly allows still fit ("bisa luar …", "atau dekat …", "tidak harus …"). When the buyer names no area at all, the area is not a failure. When the listing names only a wider area that contains the buyer's area, recommend with an issue to confirm the address."""
+STRICT_SIZE_RULE = """- Strict size: a single number ("LT 1000", "LB 300", "± 1000 m", "1000 an") is a target, so the land or building tolerances of the Tolerances line apply below it as well as above it, even when the buyer did not write "min": the listing must lie between the target minus the "below" tolerance and the target plus the "above" tolerance (with 15 %, "LT 1000" allows 850 to 1150 m2). "min X" allows X minus the "below" tolerance up to X plus the "above" tolerance. A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance. A listing outside these limits is a reject, and a minimum is never relaxed further because the buyer did not mark it strict. Give the limits in the reasons. A size the listing does not state stays an issue."""
+
+
+def strict_rules(knowledge):
+    """The strict-mode text appended to the system prompt for one pair, or '' when its chosen sales has no strict mode
+    (then the pair gets the standard system prompt)."""
+    strict = strict_mode(knowledge)
+    rules = ([STRICT_LOCATION_RULE] if strict.get('strict_location') else []) + ([STRICT_SIZE_RULE] if strict.get('strict_size') else [])
+    parts = ['\n'.join([STRICT_HEADER, *rules])] if rules else []
+    return '\n\n'.join(parts)
+
+
+def sales_prompt(knowledge):
+    """The custom AI Review prompt of the pair's chosen sales number ('' when none), appended after the run's own
+    additional instructions."""
+    text = strict_mode(knowledge).get('review_instructions')
+    return 'Custom AI Review prompt for this sales:\n' + text if text else ''
+
 
 HINT_FIELDS = ('transaction_type', 'categories', 'locations', 'strict_locations', 'exclusions', 'land_area_min', 'land_area_max',
                'building_area_min', 'building_area_max', 'price_min', 'price_max', 'price_basis', 'rent_price_min',
@@ -417,18 +465,34 @@ def user_message(item):
             "Return only the JSON object.")
 
 
-def messages_for(item):
-    system = item.get('system_prompt', SYSTEM_PROMPT)
+def system_text(item):
+    """The system prompt of one pair: the run's system prompt, the pair's sales strict mode (review-v6), the run's
+    additional instructions, then the custom prompt of the pair's sales number."""
+    knowledge = (item.get('hints') or {}).get('knowledge')
+    system = item.get('system_prompt', system_prompt())
+    if rules := strict_rules(knowledge):
+        system += '\n\n' + rules
     if item.get('custom_prompt'):
         system += '\n\nAdditional review instructions:\n' + item['custom_prompt']
-    return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_message(item)}]
+    if custom := sales_prompt(knowledge):
+        system += '\n\n' + custom
+    return system
+
+
+def messages_for(item):
+    return [{'role': 'system', 'content': system_text(item)}, {'role': 'user', 'content': user_message(item)}]
 
 
 def approx_tokens(text):
     return max(1, round(len(text) / 3.6))
 
 
-SYSTEM_TOKENS = approx_tokens(SYSTEM_PROMPT)
+SYSTEM_TOKENS = approx_tokens(SYSTEM_PROMPT)  # review-v6; use system_tokens() for the prompt in use
+
+
+def system_tokens():
+    """Tokens of the standard system prompt in use (review-v6, or the shorter review-v5 after the rollback switch)."""
+    return approx_tokens(system_prompt())
 
 
 # ---------------------------------------------------------------- decision models
@@ -614,6 +678,9 @@ class ReviewScope(MatchingPeriods):
     statuses: list[Literal['hot', 'warm', 'custom']] = Field(default_factory=lambda: list(STATUS_ORDER), min_length=1, max_length=3)
     group_keys: list[Annotated[str, Field(max_length=1000)]] | None = Field(default=None, max_length=500)
     max_pairs: int = Field(default=100, ge=1, le=MAX_PAIRS)
+    # "Ignore Memory Matching": also take pairs that earlier reviews already finished, so they can be reviewed and
+    # exported again (for example after a prompt change). Answers of the same model and prompt are still reused.
+    ignore_reviewed: bool = False
     request_id: uuid.UUID | None = None
 
     @field_validator('found_from', 'found_to', mode='before')
@@ -715,8 +782,8 @@ def list_prompts(request: Request):
         rows = conn.execute('''SELECT id,name,content,owner_id,updated_at FROM xm.ai_prompts
           WHERE company_id=current_setting('xm.workspace_id') AND (owner_id IS NULL OR owner_id=%s)
           ORDER BY lower(name),id''', (user['id'],)).fetchall()
-    return {'prompts': rows, 'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
-            'prompt_version': PROMPT_VERSION, 'decision_prompt_version': DECISION_PROMPT_VERSION}
+    return {'prompts': rows, 'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,
+            'prompt_version': active_prompt_version(), 'decision_prompt_version': DECISION_PROMPT_VERSION}
 
 
 def check_prompt_write(user, visibility):
@@ -791,12 +858,14 @@ def scan_candidates(conn, scope):
     periods = scope.model_dump(include=set(MatchingPeriods.model_fields))
     # Direction-independent public codes survive reindexing. Pending pairs are
     # reserved only while their run is live, so failed/cancelled work can retry.
-    prior = conn.execute("""SELECT DISTINCT
+    # "Ignore Memory Matching" takes finished pairs again; pairs of a live run stay reserved.
+    finished = "" if scope.ignore_reviewed else "a.status='done' OR "
+    prior = conn.execute(f"""SELECT DISTINCT
         CASE WHEN a.direction='buyer' THEN a.source_public_id ELSE a.target_public_id END AS buyer,
         CASE WHEN a.direction='buyer' THEN a.target_public_id ELSE a.source_public_id END AS listing
       FROM xm.ai_reviews a JOIN xm.ai_review_runs r ON r.id=a.run_id
       WHERE a.company_id=current_setting('xm.workspace_id')
-        AND (a.status='done' OR (a.status='pending' AND r.status IN ('queued','running')))
+        AND ({finished}(a.status='pending' AND r.status IN ('queued','running')))
         AND a.source_public_id IS NOT NULL AND a.target_public_id IS NOT NULL""").fetchall()
     reviewed = {(row['buyer'], row['listing']) for row in prior}
     directions = scope.direction_list()
@@ -890,8 +959,24 @@ def review_item(candidate, group_by, position, model, knowledge=None):
             'group_key': key, 'group_title': workspace_cache.group_title(group_by, key, group['contact_name']),
             'engine_status': candidate['status'], 'engine_score': float(target.get('score') or 0),
             'engine_explanation': list(target.get('explanation') or []), 'buyer_text': buyer_text, 'listing_text': listing_text,
-            'hints': hints, 'model': model, 'prompt_version': PROMPT_VERSION,
+            'hints': hints, 'model': model, 'prompt_version': active_prompt_version(),
             'input_hash': input_hash(buyer_text, listing_text, tolerance_values(hints.get('knowledge')))}
+
+
+@router.get('/review-people')
+def review_people():
+    """The "Only some sales contacts" list at once, before its pair counts arrive from the export plan (which can take a
+    minute on a big company). Sales watchlist grouping: every watchlist number, the keys the plan groups by. Other
+    groupings: ``groups`` is null and the list comes from the plan only."""
+    with connect() as conn:
+        group_by = company_row(conn)['listing_group_by'] or 'sender'
+        if group_by != 'sales':
+            return {'group_by': group_by, 'groups': None}
+        rows = conn.execute("""SELECT phone,label FROM xm.tracked_sales WHERE company_id=current_setting('xm.workspace_id')
+          ORDER BY label NULLS LAST,phone""").fetchall()
+    return {'group_by': group_by, 'groups': [{'key': row['phone'], 'phone': row['phone'],
+                                              'title': workspace_cache.group_title(group_by, row['phone'], row['label'])}
+                                             for row in rows]}
 
 
 def plan_run(conn, scope):
@@ -924,10 +1009,14 @@ def plan_steps(conn, scope):
     for item in items:
         first.setdefault(item['input_hash'], item)
     calls = [item for key, item in first.items() if key not in cached]
+    for item in items:
+        item['reuse'] = item['input_hash'] in cached  # read by split_estimate; not stored
     if decision:  # no text output: input tokens only
         tokens_in, tokens_out = sum(decision_tokens(item) for item in calls), 0
     else:
-        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(user_message(item)) for item in calls)
+        base_tokens = system_tokens()
+        tokens_in = sum(base_tokens + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')) + sales_prompt(item['hints'].get('knowledge')))
+                        + approx_tokens(user_message(item)) for item in calls)
         tokens_out = OUTPUT_TOKENS_GUESS * len(calls)
     info = model_info(scope.model, conn)
     pricing = info.get('pricing')
@@ -947,7 +1036,66 @@ def plan_steps(conn, scope):
         'by_direction': {direction: sum(1 for item in items if item['direction'] == direction) for direction in ('property', 'buyer')},
         'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or '')),
     }
+    batches = sales_batches(conn, items)
+    if len(batches) > 1 or (batches and batches[0][0]):
+        estimate['sales_batches'] = [{'label': batch_label(sales), 'pairs': len(part)} for sales, part in batches]
     return items, estimate, info
+
+
+# ---------------------------------------------------------------- one batch per sales with a preference (review-v6)
+def pair_sales_phone(item):
+    """The watchlist number whose AI Review preference applies to this pair (buyer's sales first), or None."""
+    tolerance = ((item.get('hints') or {}).get('knowledge') or {}).get('tolerances') or {}
+    return tolerance.get('phone') if tolerance.get('source') in ('buyer_sales', 'listing_sales') else None
+
+
+def batch_label(sales):
+    return 'Company setting' if not sales else f"Sales {sales['label'] or sales['phone']}"
+
+
+def sales_batches(conn, items):
+    """[(sales, items)]: the pairs without a sales preference first (sales None), then one batch per watchlist number
+    with an AI Review preference (tolerances, strict mode or custom prompt), because that sales number has its own prompt
+    and requirements. A company without sales preferences gets one batch [(None, items)], exactly as before."""
+    if prompt_choice() == LEGACY_PROMPT_VERSION:  # rollback: one batch, as before review-v6
+        return [(None, items)] if items else []
+    default, by_phone = [], {}
+    for item in items:
+        phone = pair_sales_phone(item)
+        (by_phone.setdefault(phone, []) if phone else default).append(item)
+    if not by_phone:
+        return [(None, items)] if items else []
+    labels = {row['phone']: row['label'] for row in conn.execute(
+        'SELECT phone,label FROM xm.tracked_sales WHERE company_id=current_setting(\'xm.workspace_id\') AND phone=ANY(%s)',
+        (list(by_phone),)).fetchall()}
+    out = [(None, default)] if default else []
+    for phone, part in sorted(by_phone.items(), key=lambda entry: ((labels.get(entry[0]) or entry[0]).lower(), entry[0])):
+        knowledge = part[0]['hints']['knowledge']
+        tolerance, strict = knowledge['tolerances'], strict_mode(knowledge)
+        out.append(({'phone': phone, 'label': labels.get(phone), 'tolerances': {field: tolerance[field] for field in PREFERENCE_FIELDS},
+                     'strict_location': bool(strict.get('strict_location')), 'strict_size': bool(strict.get('strict_size')),
+                     'custom_prompt': strict.get('review_instructions'),
+                     'rules': '\n\n'.join(text for text in (strict_rules(knowledge), sales_prompt(knowledge)) if text)}, part))
+    return out
+
+
+def split_estimate(estimate, part):
+    """The estimate of one batch of a split run: counts of its own pairs, tokens and cost shared by the calls it makes."""
+    unique = {item['input_hash']: item for item in part}
+    calls = sum(1 for item in unique.values() if not item.get('reuse'))
+    share = calls / estimate['to_call'] if estimate.get('to_call') else 0
+    groups = {}
+    for item in part:
+        group = groups.setdefault(item['group_key'], {'key': item['group_key'], 'title': item['group_title'], 'pairs': 0})
+        group['pairs'] += 1
+    out = {key: value for key, value in estimate.items() if key != 'sales_batches'}
+    out.update({'pairs': len(part), 'unique_inputs': len(unique), 'cached': len(unique) - calls, 'to_call': calls,
+                'tokens_in': round(estimate['tokens_in'] * share), 'tokens_out': round(estimate['tokens_out'] * share),
+                'cost': round(estimate['cost'] * share, 6) if estimate.get('cost') is not None else None,
+                'by_status': {status: sum(1 for item in part if item['engine_status'] == status) for status in STATUS_ORDER},
+                'by_direction': {direction: sum(1 for item in part if item['direction'] == direction) for direction in ('property', 'buyer')},
+                'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or ''))})
+    return out
 
 
 def estimate_steps(conn, scope, request):
@@ -1026,7 +1174,7 @@ def create_steps(conn, scope, request):
     if scope.request_id:
         previous = conn.execute("SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id') AND request_id=%s", (scope.request_id,)).fetchone()
         if previous:
-            return run_summary(conn, previous['id'])
+            return run_with_batches(conn, previous['id'])
     charged = current_user(request)['role'] != 'admin'
     month = credit_month()
     if charged and review_credits(conn, month)['remaining'] <= 0:
@@ -1041,21 +1189,35 @@ def create_steps(conn, scope, request):
     key_id = resolve_key_id(conn, scope.key_id)
     items, estimate, info = yield from plan_steps(conn, scope)
     if not items:
-        raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
-    run_id = uuid.uuid4()
+        skipped = '' if scope.ignore_reviewed else (' Pairs that earlier reviews already checked are skipped: tick '
+                                                    '"Ignore Memory Matching" to review them again.')
+        raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.' + skipped)
     payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
                'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
-               'system_prompt': SYSTEM_PROMPT, 'decision_questions': DECISION_QUESTIONS,
+               'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,
                'credits_charged': 1 if charged else 0}
-    conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
-      VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
-      (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(payload),
-       json.dumps(estimate, default=str), scope.request_id))
+    # Pairs of a sales number with an AI Review preference get their own run (its own prompt and requirements); the
+    # runs of one start share one credit, charged on the first. Without sales preferences: one run, as before.
+    batches = sales_batches(conn, items)
+    split = len(batches) > 1 or bool(batches[0][0])
+    run_ids = [uuid.uuid4() for _ in batches]
     columns = ('run_id', 'company_id', *ITEM_COLUMNS)
-    with conn.cursor() as cursor:
-        cursor.executemany(
-            f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
-            [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in items])
+    for index, ((sales, part), run_id) in enumerate(zip(batches, run_ids)):
+        run_payload, run_estimate = payload, estimate
+        if split:
+            run_payload = {**payload, 'credits_charged': payload['credits_charged'] if index == 0 else 0,
+                           'batch_group': str(run_ids[0]), 'batch_index': index + 1, 'batch_count': len(batches),
+                           'batch_label': batch_label(sales), 'sales_batch': sales}
+            run_estimate = split_estimate(estimate, part)
+            part = [{**item, 'position': position} for position, item in enumerate(part)]
+        conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id,created_at)
+          VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp())''',
+          (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(run_payload),
+           json.dumps(run_estimate, default=str), scope.request_id if index == 0 else None))
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                f"INSERT INTO xm.ai_reviews({','.join(columns)}) VALUES (%s,current_setting('xm.workspace_id'),{','.join(['%s'] * len(ITEM_COLUMNS))})",
+                [(run_id, *[json.dumps(item[c], default=str) if c in JSON_COLUMNS else item[c] for c in ITEM_COLUMNS]) for item in part])
     if charged:  # the first run of a month starts the count again; unused credits do not carry over
         conn.execute('''UPDATE xm.app_preferences SET ai_review_credits_used=CASE WHEN ai_review_credits_month=%s
             THEN ai_review_credits_used+1 ELSE 1 END, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')''',
@@ -1063,7 +1225,17 @@ def create_steps(conn, scope, request):
     else:  # company accounts do not choose a model; only the super admin's runs change the company's last model
         conn.execute("UPDATE xm.app_preferences SET ai_review_model=%s WHERE company_id=current_setting('xm.workspace_id')", (scope.model,))
     conn.commit()
-    return run_summary(conn, run_id)
+    return run_with_batches(conn, run_ids[0])
+
+
+def run_with_batches(conn, run_id):
+    """The run summary; a run that was split per sales also lists every run of its start in ``batches`` (first one first)."""
+    summary = run_summary(conn, run_id)
+    group = (summary.get('payload') or {}).get('batch_group')
+    if group:
+        rows = conn.execute(RUN_SQL + " AND r.payload->>'batch_group'=%s ORDER BY (r.payload->>'batch_index')::int", (group,)).fetchall()
+        summary['batches'] = [_summary(row) for row in rows]
+    return summary
 
 
 @router.post('/review-runs', status_code=202)
@@ -1145,7 +1317,7 @@ def list_runs(limit: int = 30, offset: int = 0):
 @router.get('/review-runs/{run_id}')
 def get_run(run_id: uuid.UUID):
     with connect() as conn:
-        return run_summary(conn, run_id)
+        return run_with_batches(conn, run_id)
 
 
 @router.post('/review-runs/{run_id}/cancel')
@@ -1316,6 +1488,13 @@ def approved_pairs(conn, run):
     return selected
 
 
+def export_name(run):
+    """The export file name: a run that is one part of a split start carries its sales ("Saran-AI-Disetujui-Sales-Sari"), so
+    the downloads of the parts can be told apart."""
+    label = re.sub(r'[^A-Za-z0-9]+', '-', str((run.get('payload') or {}).get('batch_label') or '')).strip('-')[:40]
+    return 'Saran-AI-Disetujui' + (f'-{label}' if label else '')
+
+
 @router.get('/review-runs/{run_id}/export')
 def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'grouped'):
     from export_all import people_file, selection_people
@@ -1327,7 +1506,7 @@ def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'g
             raise HTTPException(404, 'AI Review has not recommended any pair in this run yet.')
         group_by = company['listing_group_by'] or 'sender'
         people = selection_people(conn, selected, group_by)
-    return people_file(people, group_by, company['company_name'], output, 'Saran-AI-Disetujui')
+    return people_file(people, group_by, company['company_name'], output, export_name(run))
 
 
 # ---------------------------------------------------------------- worker
@@ -1480,7 +1659,7 @@ def process_run_chunk(run_id, chunk=CHUNK):
             return
         for item in items:
             item['custom_prompt'] = (run['payload'] or {}).get('custom_prompt', '')
-            item['system_prompt'] = (run['payload'] or {}).get('system_prompt', SYSTEM_PROMPT)
+            item['system_prompt'] = (run['payload'] or {}).get('system_prompt', system_prompt())
             item['decision_questions'] = (run['payload'] or {}).get('decision_questions', DECISION_QUESTIONS)
         unique = list({item['input_hash']: item for item in reversed(items)}.values())[::-1]
         # Earlier answers for the same texts, model and prompt version are reused without calling the API.

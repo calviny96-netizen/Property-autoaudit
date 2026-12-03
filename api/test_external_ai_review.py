@@ -7,7 +7,9 @@ import uuid
 from unittest.mock import patch
 
 import test_property_mcp_auth as mcp_tests
-from test_v4_features import V4Case
+from db import connect
+from tenant import workspace_scope
+from test_v4_features import SALES_A, V4Case
 
 
 BATCH_PATH = '/ai/external-batches'
@@ -95,6 +97,59 @@ class ExternalAiReviewTests(V4Case):
         self.assertEqual(self.call(self.boss, path), batch)
         imported = self.call(self.boss, path + '/results', 'POST', {'results': valid})
         self.assertEqual(imported['saved'], len(valid))
+
+    def test_company_knowledge_and_one_batch_per_sales_with_a_preference(self):
+        # external-v2: each pair carries the company knowledge text-model runs use; a sales number with an AI Review
+        # preference gets its own batch with its rules and custom prompt.
+        self.seed()
+        plain = self.call(self.boss, BATCH_PATH, 'POST', {'limit': 200}, status=201)
+        self.assertEqual((plain['prompt_version'], plain['batches'], plain['sales'], plain['label']), ('external-v2', None, None, None))
+        self.assertTrue(plain['system_prompt'].startswith('You are a senior property-matching reviewer'))
+        for candidate in plain['candidates']:
+            self.assertTrue(candidate['knowledge_text'].startswith('COMPANY KNOWLEDGE'))
+            self.assertIn('Tolerances (company setting)', candidate['knowledge_text'])
+            self.assertEqual(candidate['knowledge']['tolerances']['source'], 'company')
+            self.assertIn('radius_km', candidate['knowledge'])
+        total = len(plain['candidates'])
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A], 'labels': {SALES_A: 'Sari'}})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_size': True, 'land_up_pct': 10, 'review_instructions': 'LT harus persis'}})
+        split = self.call(self.boss, BATCH_PATH, 'POST', {'limit': 200}, status=201)
+        refs = split['batches']
+        self.assertEqual([ref['label'] for ref in refs], ['Company setting', 'Sales Sari'])
+        self.assertEqual((split['batch_id'], split['label'], split['sales']), (refs[0]['batch_id'], 'Company setting', None))
+        self.assertEqual(sum(ref['pairs'] for ref in refs), total)
+        sari = self.call(self.boss, f"{BATCH_PATH}/{refs[1]['batch_id']}")
+        self.assertEqual((sari['sales']['phone'], sari['sales']['strict_size'], sari['sales']['custom_prompt'], sari['sales']['tolerances']['land_up_pct']),
+                         (SALES_A, True, 'LT harus persis', 10.0))
+        self.assertIn('- Strict size:', sari['sales']['rules'])
+        self.assertTrue(sari['sales']['rules'].endswith('Custom AI Review prompt for this sales:\nLT harus persis'))
+        for candidate in sari['candidates']:
+            self.assertIn('Strict size: yes', candidate['knowledge_text'])
+            self.assertNotIn('phone', candidate['knowledge']['tolerances'])
+            self.assertNotIn('review_instructions', candidate['knowledge']['tolerances'])  # once in the batch's sales, not 200 times
+            self.assertNotIn('LT harus persis', json.dumps(candidate))
+            self.assertNotIn(SALES_A, json.dumps(candidate))
+        for candidate in split['candidates']:
+            self.assertNotIn('Strict size', candidate['knowledge_text'])
+        results = [{'pair_id': c['pair_id'], 'decision': 'reject', 'confidence': 0.8, 'reasons': ['LT terlalu besar']} for c in sari['candidates']]
+        imported = self.call(self.boss, f"{BATCH_PATH}/{refs[1]['batch_id']}/results", 'POST', {'results': results})
+        summary = self.call(self.boss, f"/ai/review-runs/{imported['run_id']}")
+        self.assertEqual((summary['prompt_version'], summary['payload']['batch_label']), ('external-v2', 'Sales Sari'))
+
+    def test_external_v1_batches_stay_readable_and_importable(self):
+        self.seed()
+        batch = self.call(self.boss, BATCH_PATH, 'POST', {'limit': 1}, status=201)
+        with workspace_scope(self.company['company_id']), connect() as conn:
+            conn.execute("""UPDATE xm.ai_external_batches SET prompt_version=NULL,
+              candidates=(SELECT jsonb_agg(c - 'knowledge' - 'knowledge_text') FROM jsonb_array_elements(candidates) c) WHERE id=%s""",
+                         (batch['batch_id'],))
+            conn.commit()
+        old = self.call(self.boss, f"{BATCH_PATH}/{batch['batch_id']}")
+        self.assertEqual((old['prompt_version'], old['system_prompt'], old['candidates'][0]['knowledge']), ('external-v1', None, None))
+        imported = self.call(self.boss, f"{BATCH_PATH}/{batch['batch_id']}/results", 'POST', {'results': [
+            {'pair_id': old['candidates'][0]['pair_id'], 'decision': 'unsure', 'confidence': 0.5, 'reasons': []}]})
+        self.assertEqual(self.call(self.boss, f"/ai/review-runs/{imported['run_id']}")['prompt_version'], 'external-v1')
 
     def test_authenticated_mcp_creates_downloads_and_imports_a_batch(self):
         self.seed()

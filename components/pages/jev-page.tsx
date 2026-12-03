@@ -33,7 +33,8 @@ export default function JevPage({ params, navigate }: { params?: URLSearchParams
       onOpenRun={id => open(ROUTES.jev, { view: 'reviews', page: String(page), [ROUTE_PARAMS.run]: id })} />
   </div>;
   if (runId) return <RunView key={`${runId}:${reviewId ?? ''}`} runId={runId} reviewId={reviewId}
-    onBack={() => archive ? openPage(page) : open(ROUTES.jev, reviewId ? { view: 'history' } : {})} />;
+    onBack={() => archive ? openPage(page) : open(ROUTES.jev, reviewId ? { view: 'history' } : {})}
+    onOpenRun={(id) => open(ROUTES.jev, archive ? { view: 'reviews', page: String(page), [ROUTE_PARAMS.run]: id } : { [ROUTE_PARAMS.run]: id })} />;
   return <Overview onPage={openPage} onHistory={() => open(ROUTES.jev, { view: 'history' })} onOpenRun={(id) => open(ROUTES.jev, { [ROUTE_PARAMS.run]: id })} onOpenKeys={() => open(ROUTES.settings, { [ROUTE_PARAMS.tab]: 'ai' })} />;
 }
 

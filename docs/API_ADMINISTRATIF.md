@@ -158,8 +158,9 @@ Angka ini adalah probabilitas kecocokan/rekomendasi dari **decision model Jev**,
 | Endpoint | Fungsi |
 | --- | --- |
 | `GET /ai/models` | Model dan default |
-| `POST /ai/review-runs/estimate` | Estimasi pasangan/biaya; `{}` memakai default |
-| `POST /ai/review-runs` | Mulai review; `{}` memakai default dan key company |
+| `GET /ai/review-people` | Daftar Sales watchlist untuk pemilih orang (`groups` null bila grouping per sender) |
+| `POST /ai/review-runs/estimate` | Estimasi pasangan/biaya; `{}` memakai default. `ignore_reviewed: true` = Abaikan Memory Matching |
+| `POST /ai/review-runs` | Mulai review; `{}` memakai default dan key company. `ignore_reviewed: true` mengambil lagi pasangan yang sudah pernah direview (jawaban sama dipakai ulang tanpa biaya AI) |
 | `GET /ai/review-runs` | Riwayat run |
 | `GET /ai/review-runs/{id}` | Progres |
 | `GET /ai/review-runs/{id}/results` | Hasil/filter keputusan; lihat OpenAPI |

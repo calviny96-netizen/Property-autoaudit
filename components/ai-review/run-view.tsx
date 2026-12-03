@@ -32,7 +32,7 @@ function countFor(run: JevRun, filter: Filter) {
 }
 
 /** One review run: progress, cost, the AI's verdicts per sender / sales contact, overrides and the AI-approved export. */
-export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?: number; onBack: () => void }) {
+export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string; reviewId?: number; onBack: () => void; onOpenRun?: (id: string) => void }) {
   const { usd } = useUsdPricing();
   const api = useApi();
   const { user } = useSession();
@@ -124,6 +124,29 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
           actions={<Button isIconOnly size="sm" variant="ghost" aria-label="Refresh" onPress={() => { setTick((v) => v + 1); setResultsTick((v) => v + 1); }}><RefreshCw className="size-4" /></Button>}>
           <div className="space-y-5">
             {run.status === 'failed' && run.error && <Notice status="danger" title="The review stopped">{run.error}</Notice>}
+            {run.batches && run.batches.length > 1 && (
+              <Notice title={`Part ${payload.batch_index ?? 1} of ${run.batches.length} of one start`}>
+                <p>Sales numbers with their own AI Review preference are reviewed separately, each with its own rules. {external ? '' : 'The parts share one credit.'}</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {run.batches.map((batch) => (
+                    <Button key={batch.id} size="sm" variant={batch.id === run.id ? 'secondary' : 'tertiary'} isDisabled={batch.id === run.id || !onOpenRun}
+                      onPress={() => onOpenRun?.(batch.id)}>
+                      {batch.payload.batch_label ?? 'Review'} · {countLabel(batch.total, 'pair')}
+                    </Button>
+                  ))}
+                </div>
+              </Notice>
+            )}
+            {payload.sales_batch && (
+              <Collapsible title={`Rules of ${payload.batch_label ?? 'this sales'}`} description="Added to the standard prompt for every pair of this review, on top of the company knowledge.">
+                <DetailList columns={2} items={[
+                  { label: 'Strict location', value: payload.sales_batch.strict_location ? 'On' : 'Off' },
+                  { label: 'Strict size', value: payload.sales_batch.strict_size ? 'On' : 'Off' },
+                  { label: 'Tolerances', value: `Price +${payload.sales_batch.tolerances.price_up_pct}% · LT −${payload.sales_batch.tolerances.land_down_pct}% / +${payload.sales_batch.tolerances.land_up_pct}% · LB −${payload.sales_batch.tolerances.building_down_pct}% / +${payload.sales_batch.tolerances.building_up_pct}%` },
+                ]} />
+                {payload.sales_batch.custom_prompt && <p className="mt-3 whitespace-pre-wrap break-words text-sm"><span className="font-semibold">Custom prompt: </span>{payload.sales_batch.custom_prompt}</p>}
+              </Collapsible>
+            )}
             <ProgressBar aria-label="Review progress" value={Math.round(fraction * 100)} color="accent" size="lg">
               <div className="mb-1.5 flex items-baseline justify-between gap-3 text-sm">
                 <span className="font-semibold">{number(run.done + run.failed)} of {countLabel(run.total, 'pair')} reviewed</span>
@@ -153,6 +176,7 @@ export function RunView({ runId, reviewId, onBack }: { runId: string; reviewId?:
                   { label: 'Listings posted', value: dates(payload.listing_date_from, payload.listing_date_to) },
                 ]),
                 { label: 'People', value: payload.group_keys ? countLabel(payload.group_keys.length, 'selected person', 'selected people') : 'Everyone' },
+                ...(payload.ignore_reviewed ? [{ label: 'Memory Matching', value: 'Ignored: pairs reviewed before were reviewed again' }] : []),
                 ...(technical && !external ? [{ label: 'Prompt version', value: run.prompt_version }] : []),
               ]} />
             </Collapsible>

@@ -1,6 +1,7 @@
 """AI Review over real HTTP + PostgreSQL with a fake OpenRouter (no network, no real API key)."""
 import io
 import json
+import uuid
 import os
 import re
 import stat
@@ -370,6 +371,69 @@ class RunTests(JevCase):
         for content in contents:
             self.assertNotIn(SALES_A, content)
 
+    def test_sales_with_a_preference_gets_its_own_review(self):
+        # review-v6: the pairs of a sales number with an AI Review preference are a separate review with its own rules;
+        # the reviews of one start share one credit.
+        self.seed()
+        self.add_key()
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A], 'labels': {SALES_A: 'Sari'}})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_location': True, 'review_instructions': 'Hanya tawarkan listing di kota yang diminta'}})
+        estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'})
+        self.assertEqual([batch['label'] for batch in estimate['sales_batches']], ['Company setting', 'Sales Sari'])
+        used = self.call(self.boss, '/ai/credits')['used']
+        request_id = str(uuid.uuid4())
+        run = self.start(directions='buyer', request_id=request_id)
+        batches = run['batches']
+        self.assertEqual([batch['payload']['batch_label'] for batch in batches], ['Company setting', 'Sales Sari'])
+        self.assertEqual(batches[0]['id'], run['id'])
+        self.assertEqual([batch['payload']['credits_charged'] for batch in batches], [1, 0])
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+        self.assertEqual(sum(batch['total'] for batch in batches), estimate['pairs'])
+        self.assertEqual([batch['total'] for batch in batches], [part['pairs'] for part in estimate['sales_batches']])
+        sales = batches[1]['payload']['sales_batch']
+        self.assertEqual((sales['phone'], sales['label'], sales['strict_location'], sales['strict_size']), (SALES_A, 'Sari', True, False))
+        self.assertIn('- Strict location:', sales['rules'])
+        self.assertIn('Custom AI Review prompt for this sales:\nHanya tawarkan', sales['rules'])
+        # Opening either part lists both; the run list shows both.
+        self.assertEqual([b['id'] for b in self.call(self.boss, f"/ai/review-runs/{batches[1]['id']}")['batches']], [b['id'] for b in batches])
+        self.assertEqual({r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']}, {b['id'] for b in batches})
+        # The parts of one start never share a created_at, so the run list and the worker keep their order (Company setting first).
+        self.assertLess(batches[0]['created_at'], batches[1]['created_at'])
+        self.assertEqual([r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']], [b['id'] for b in reversed(batches)])
+        self.assertEqual([ai_review.export_name(b) for b in batches], ['Saran-AI-Disetujui-Company-setting', 'Saran-AI-Disetujui-Sales-Sari'])
+        self.work()
+        chats = [chat['payload']['messages'] for chat in self.fake.chats()]
+        sari = [messages for messages in chats if 'LT 105' in messages[1]['content']]
+        self.assertEqual(len(sari), 1)
+        self.assertIn('Sales strict mode', sari[0][0]['content'])
+        self.assertTrue(sari[0][0]['content'].endswith('Custom AI Review prompt for this sales:\nHanya tawarkan listing di kota yang diminta'))
+        self.assertIn('COMPANY KNOWLEDGE', sari[0][1]['content'])  # on top of the company knowledge, not instead of it
+        self.assertIn('Strict location: yes', sari[0][1]['content'])
+        for messages in chats:
+            if 'LT 105' not in messages[1]['content']:
+                self.assertNotIn('Sales strict mode', messages[0]['content'])
+                self.assertNotIn('Custom AI Review prompt', messages[0]['content'])
+        for batch in batches:
+            done = self.call(self.boss, f"/ai/review-runs/{batch['id']}")
+            self.assertEqual((done['status'], done['done'] + done['failed']), ('completed', batch['total']))
+        # The same request_id returns the same split start.
+        again = self.start(directions='buyer', request_id=request_id)
+        self.assertEqual([b['id'] for b in again['batches']], [b['id'] for b in batches])
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+
+    def test_no_sales_preference_keeps_one_review(self):
+        self.seed()
+        self.add_key()
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'directions': 'buyer'})
+        self.assertNotIn('sales_batches', estimate)
+        run = self.start(directions='buyer')
+        self.assertNotIn('batches', run)
+        self.assertFalse({'batch_group', 'batch_label', 'sales_batch'} & set(run['payload']))
+        self.assertEqual(ai_review.export_name(run), 'Saran-AI-Disetujui')
+        self.assertEqual(run['payload']['credits_charged'], 1)
+
     def test_alias_model_is_sent_unchanged_and_needs_a_key(self):
         self.seed()
         list_model('~typesafe/jev-latest', 'Jev Latest')  # decision models only come from older lists
@@ -541,6 +605,56 @@ class RunTests(JevCase):
             self.assertEqual([row['id'] for row in filtered], [
                 row['id'] for row in pairs if row['decision'] == filters['decision'] and row['engine_status'] == filters['level']
             ])
+
+    def test_ignore_memory_matching_reviews_and_exports_reviewed_pairs_again(self):
+        self.seed()
+        self.add_key()
+        windows = dict(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
+        first = self.start(**windows)
+        self.work()
+        calls = len(self.fake.chats())
+        # Default: every pair was reviewed already, so nothing is left and the error points at the checkbox.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK))['pairs'], 0)
+        nothing = self.call(self.boss, '/ai/review-runs', 'POST', dict(windows, model=DEEPSEEK), status=400)
+        self.assertIn('Ignore Memory Matching', json.dumps(nothing))
+        # Ignore Memory Matching: the same pairs again; the same model and prompt reuse the earlier answers for free.
+        again = self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK, ignore_reviewed=True))
+        self.assertEqual(again['pairs'], first['total'])
+        self.assertEqual((again['to_call'], again['cached']), (0, again['unique_inputs']))
+        second = self.start(ignore_reviewed=True, **windows)
+        self.assertEqual(second['total'], first['total'])
+        self.assertTrue(self.call(self.boss, f"/ai/review-runs/{second['id']}")['payload']['ignore_reviewed'])
+        # While that run is live its pairs stay reserved, even for another "Ignore Memory Matching" run.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST',
+                                   dict(windows, model=DEEPSEEK, ignore_reviewed=True))['pairs'], 0)
+        self.work()
+        self.assertEqual(len(self.fake.chats()), calls)
+        done = self.call(self.boss, f"/ai/review-runs/{second['id']}")
+        self.assertEqual((done['status'], done['cached'], done['recommend']), ('completed', second['total'],
+                         self.call(self.boss, f"/ai/review-runs/{first['id']}")['recommend']))
+        # The new run exports the AI-approved pairs again.
+        with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{second['id']}/export"))) as bundle:
+            self.assertEqual(len(bundle.namelist()), 2)
+        # Another prompt is not covered by the earlier answers: the model reads the pairs again.
+        fresh = self.call(self.boss, '/ai/review-runs/estimate', 'POST',
+                          dict(windows, model=DEEPSEEK, ignore_reviewed=True, custom_prompt='Be strict about the area.'))
+        self.assertEqual((fresh['pairs'], fresh['to_call']), (first['total'], fresh['unique_inputs']))
+
+    def test_review_people_lists_the_watchlist_at_once(self):
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        self.call(self.admin, '/company/settings', 'PUT', {'listing_group_by': 'sender'}, owner=self.user)
+        self.assertEqual(self.call(self.boss, '/ai/review-people'), {'group_by': 'sender', 'groups': None})
+        self.call(self.admin, '/company/settings', 'PUT', {'listing_group_by': 'sales'}, owner=self.user)
+        people = self.call(self.boss, '/ai/review-people')
+        self.assertEqual(people['group_by'], 'sales')
+        self.assertEqual([(g['key'], g['phone']) for g in people['groups']], [(SALES_A, SALES_A)])
+        self.assertIn(SALES_A[-4:], people['groups'][0]['title'].replace(' ', '').replace('-', ''))
+        # The keys are the ones the export plan groups by, so ticking them picks the same people.
+        self.seed()
+        plan = self.call(self.boss, '/export/all/plan', 'POST', {'direction': 'buyer', 'combined': True, 'statuses': 'hot,warm,custom',
+                                                                  'buyer_date_from': '', 'listing_date_from': ''})
+        self.assertTrue(plan['groups'])
+        self.assertTrue({g['key'] for g in plan['groups']} <= {g['key'] for g in people['groups']}, plan['groups'])
 
     def test_cancel_stops_before_the_next_chunk(self):
         self.seed()

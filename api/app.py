@@ -49,6 +49,8 @@ API_DESCRIPTION = """API Property AutoAudit. Dokumentasi ini memerlukan sesi log
 - `GET /matches?limit=200` mengambil pasangan buyer–listing dengan skor engine tertinggi dalam bentuk JSON.
   Nama tool MCP untuk operasi ini adalah `property_get_matches`.
 - `GET /ai/review-runs/{run_id}/results` membaca hasil AI Review dalam bentuk JSON.
+- `POST /ai/review-runs` dan `/ai/review-runs/estimate` menerima `ignore_reviewed: true` (Abaikan Memory Matching): pasangan yang
+  sudah pernah direview diambil lagi agar bisa diekspor ulang. `GET /ai/review-people` mengambil daftar Sales watchlist untuk pemilih orang.
 - `PUT /ai/reviews/{review_id}/override` menyimpan keputusan untuk AI Review yang sudah selesai.
 - `POST /ai/external-batches` mengambil hingga 200 kandidat sesuai peringkat skor engine dan membuat snapshot
   dengan `batch_id` serta `pair_id` stabil. Unduh snapshot sebagai file JSON melalui

@@ -243,3 +243,21 @@ berubah. Tahap penutup ini juga akan menjadi batas bawah waktu run inkremental K
 
 Indeks payload `transaction_type` (langkah 2d, `XM_QDRANT_PURPOSE_INDEX=1`) belum pernah dijalankan ke Qdrant asli
 dan belum diukur.
+
+## 10. Rekomendasi untuk mesin matching (review cabang samping, 3 Des 2026)
+
+Tidak diubah di cabang ini karena `api/matching_rules.py` dan `api/matcher.py` di luar cakupan. Perlu keputusan sebelum reindex Konig.
+
+**Minimum tanpa maksimum terbuka ke atas di matcher.** `hot_band` memang dirancang begitu ("a minimum only: [a, ∞)"), jadi
+`band((300, None), (h, h), 15, 15)` mengembalikan `inside / 100` untuk h = 300, 400, 3.000 dan 12.000. Sebelum perbaikan parser,
+"Luas minimum 300m" terbaca persis 300/300 (karena kata "minimum" belum dikenal) dan listing 12.000 m2 ditolak. Setelah reindex,
+sekitar 43 dokumen Konig (51 di semua perusahaan) pindah dari persis ke minimum saja, jadi listing yang jauh lebih besar dari
+kebutuhan buyer bisa menjadi Hot. Aturan "tanpa maksimum, batasnya ukuran yang disebut + toleransi atas" sudah ada di prompt AI Review
+`review-v6`, tetapi belum di matcher, jadi pasangan yang diekspor tanpa AI Review tetap lolos.
+
+Saran, aditif dan diberi flag (mis. `XM_MATCHING_MIN_CAP=1`, default mati): di `band`, bila kebutuhan area hanya minimum (a terisi,
+b kosong), pakai batas efektif `a × (1 + up/100)` dengan toleransi "atas" perusahaan atau sales, lalu tolak (skor 0, sisi `above`)
+bila listing lebih besar. Tambahkan tes: kebutuhan (300, None) terhadap listing 12.000 m2 harus ditolak, terhadap 340 m2 tetap lolos.
+Ini mengubah hasil matching semua buyer "min X", jadi ukur dulu dampaknya di data Konig sebelum flag dinyalakan.
+
+Alternatif tanpa menyentuh matcher: biarkan batas hanya di AI Review dan beri tahu sales bahwa ekspor tanpa AI Review masih terbuka ke atas.
