@@ -340,3 +340,38 @@ class PromptRollbackTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class IPv4FirstTests(unittest.TestCase):
+    """OpenRouter connections try IPv4 before IPv6 (the production server's IPv6 route only times out)."""
+
+    def test_ipv4_addresses_come_first(self):
+        import socket
+        v6a, v4a, v6b, v4b = ((socket.AF_INET6, 1, 6, '', ('::1', 443, 0, 0)), (socket.AF_INET, 1, 6, '', ('1.1.1.1', 443)),
+                              (socket.AF_INET6, 1, 6, '', ('::2', 443, 0, 0)), (socket.AF_INET, 1, 6, '', ('2.2.2.2', 443)))
+        self.assertEqual(ai_review.ipv4_first([v6a, v4a, v6b, v4b]), [v4a, v4b, v6a, v6b])
+
+    def test_connect_falls_back_and_uses_a_short_connect_timeout(self):
+        import socket
+        infos = [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 443, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.1.1.1', 443))]
+        tried = []
+
+        class FakeSocket:
+            def __init__(self, family, kind, proto):
+                self.family, self.timeouts = family, []
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, address):
+                tried.append(address[0])
+                if self.family == socket.AF_INET:
+                    raise OSError('IPv4 refused')
+
+            def close(self):
+                pass
+
+        with patch('socket.getaddrinfo', return_value=infos), patch('socket.socket', FakeSocket):
+            sock = ai_review.connect_ipv4_first('openrouter.ai', 443, 60, connect_timeout=5)
+        self.assertEqual(tried, ['1.1.1.1', '::1'])  # IPv4 first, then IPv6
+        self.assertEqual(sock.timeouts, [5, 60])  # short connect timeout, then the request timeout

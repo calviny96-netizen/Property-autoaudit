@@ -199,3 +199,11 @@ Mawar / Pregolan vs Kertajaya Indah, Medokan Asri vs Rungkut Mapan); a landmark 
 "di raya X" become "Need buyer approval" issues; point 11 covers strict "wajib" sizes, uses an industrial estate or a
 small cluster house cannot serve, and reasons for "unsure". `XM_AI_REVIEW_PROMPT=review-v5` still gives the exact v5
 prompt; earlier answers are not reused because the version changed.
+
+### OpenRouter connections: IPv4 first (3 December 2026)
+
+On production a model check ("Check availability") took 39.7 s while OpenRouter answers in under a second: the server's
+IPv6 route to OpenRouter only times out (two IPv6 addresses × 20 s), and every new urllib connection paid that before
+falling back to IPv4. That includes every AI Review chat request. `http_json` now connects to IPv4 addresses first, each
+with a short connect timeout (`XM_OPENROUTER_CONNECT_TIMEOUT`, default 5 s), then IPv6. Through a proxy the standard
+connection is kept. Rollback: `XM_OPENROUTER_IPV4_FIRST=0`. Tests: `test_review_context.IPv4FirstTests`.

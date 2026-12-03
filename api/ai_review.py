@@ -11,11 +11,14 @@ results, overrides); "Export AI-approved" (``export_start``) is one ZIP for the 
 with the same per-person PDF layout as "Export both directions".
 """
 import hashlib
+import http.client
 import io
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -132,12 +135,62 @@ class TransportError(Exception):
     """No HTTP answer (timeout, DNS, connection reset)."""
 
 
+# The production server reaches OpenRouter over IPv6 only after long connect timeouts (a model check took ~40 s while
+# OpenRouter answers in under a second). Connections therefore try IPv4 addresses first, each with a short connect
+# timeout, then IPv6. XM_OPENROUTER_IPV4_FIRST=0 restores the plain urllib connection.
+CONNECT_TIMEOUT = float(os.getenv('XM_OPENROUTER_CONNECT_TIMEOUT', '5') or 5)
+
+
+def ipv4_first(infos):
+    """getaddrinfo results with IPv4 addresses before IPv6, each family in its original order."""
+    return sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+
+
+def connect_ipv4_first(host, port, timeout, connect_timeout=None):
+    """A connected TCP socket: every address in ipv4_first order, each with a short connect timeout."""
+    connect_timeout = min(timeout, connect_timeout or CONNECT_TIMEOUT) if timeout else (connect_timeout or CONNECT_TIMEOUT)
+    error = None
+    for family, kind, proto, _, address in ipv4_first(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(connect_timeout)
+            sock.connect(address)
+            sock.settimeout(timeout)
+            return sock
+        except OSError as exc:
+            error = exc
+            sock.close()
+    raise error or OSError(f'no address for {host}')
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        if self._tunnel_host:  # through a proxy: keep the standard behaviour
+            return super().connect()
+        sock = connect_ipv4_first(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _IPv4FirstHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_IPv4FirstHTTPSConnection, req, context=ssl.create_default_context())
+
+
+_IPV4_FIRST_OPENER = urllib.request.build_opener(_IPv4FirstHTTPSHandler())
+
+
+def _urlopen(request, timeout):
+    if os.getenv('XM_OPENROUTER_IPV4_FIRST', '1').strip() == '0':
+        return urllib.request.urlopen(request, timeout=timeout)
+    return _IPV4_FIRST_OPENER.open(request, timeout=timeout)
+
+
 def http_json(method, url, headers=None, payload=None, timeout=REQUEST_TIMEOUT):
     """(status, parsed JSON or {'_text': body}). Network failures raise TransportError. Tests replace this function."""
     body = None if payload is None else json.dumps(payload).encode()
     request = urllib.request.Request(url, data=body, method=method, headers={'Content-Type': 'application/json', **(headers or {})})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _urlopen(request, timeout) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
