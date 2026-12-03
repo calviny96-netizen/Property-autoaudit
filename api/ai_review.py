@@ -34,7 +34,7 @@ from company import MatchingFilterDefaults, company_row
 from db import connect
 from parser import clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
-from review_context import Knowledge, knowledge_text, row_phones, tolerance_values
+from review_context import Knowledge, knowledge_text, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
 
 router = APIRouter(prefix='/ai')
@@ -49,7 +49,10 @@ router = APIRouter(prefix='/ai')
 # silence although the listing's name showed a housing estate, another city offered as an alternative, a use the listing
 # cannot serve (office in a perumahan, daily villa vs yearly lease), and "DM (7,5)" prices left unread. New point 3
 # (exclusions), use in point 2, unit-less prices in point 5, and a reason that admits a failure must end in "reject".
-PROMPT_VERSION = 'review-v5'
+# review-v6: per-sales strict mode (Sales watchlist → Edit preference). A sales number that needs exact matches gets the
+# strict location / strict size rules and its own instructions appended to the system prompt of its pairs only (the buyer's
+# sales first, as for the tolerances); they are part of the cache key. Pairs without strict mode get the review-v5 text.
+PROMPT_VERSION = 'review-v6'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
 EXTERNAL_MODEL_LABEL = 'External AI Review'
@@ -365,6 +368,24 @@ Answer with ONE JSON object and nothing else:
 - issues: short Indonesian notes on what an agent should double-check (may be empty).
 Never invent facts that are not in the texts."""
 
+# Prompt review-v6: appended to SYSTEM_PROMPT only for a pair whose chosen sales has strict mode on (strict_rules); the
+# COMPANY KNOWLEDGE block then carries the matching "Strict location: yes" / "Strict size: yes" lines.
+STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
+STRICT_LOCATION_RULE = """- Strict location: the listing must be in the city or regency the buyer named, and also in the district, area or cluster when the buyer named one. A listing in another city or regency (Kota Batu for a buyer who asked for Sidoarjo), in another district, or in another cluster is a reject. There are no nearby alternatives: a cluster within the company radius or another area in the same region does not fit, and never use "Need buyer approval" for the location. Areas the buyer explicitly allows still fit ("bisa luar …", "atau dekat …", "tidak harus …"). When the buyer names no area at all, the area is not a failure. When the listing names only a wider area that contains the buyer's area, recommend with an issue to confirm the address."""
+STRICT_SIZE_RULE = """- Strict size: use the land and building tolerances of the Tolerances line in both directions. A single number ("LT 1000", "LB 300", "± 1000 m", "1000 an") is a target: the listing must lie between the target minus the tolerance and the target plus the tolerance (with 15 %, "LT 1000" allows 850 to 1150 m2). A range a–b allows a minus the tolerance up to b plus the tolerance. "min X" with a single number allows X minus the tolerance up to X plus 50 %. A listing outside these limits is a reject, larger as well as smaller: LT 12.000 for a buyer who asked for LT 1000 is a reject. A size the listing does not state stays an issue."""
+
+
+def strict_rules(knowledge):
+    """The strict-mode text appended to the system prompt for one pair, or '' when its chosen sales has no strict mode
+    (then the system prompt stays exactly the review-v5 text)."""
+    strict = strict_mode(knowledge)
+    rules = ([STRICT_LOCATION_RULE] if strict.get('strict_location') else []) + ([STRICT_SIZE_RULE] if strict.get('strict_size') else [])
+    parts = ['\n'.join([STRICT_HEADER, *rules])] if rules else []
+    if strict.get('review_instructions'):
+        parts.append('Sales instructions:\n' + strict['review_instructions'])
+    return '\n\n'.join(parts)
+
+
 HINT_FIELDS = ('transaction_type', 'categories', 'locations', 'strict_locations', 'exclusions', 'land_area_min', 'land_area_max',
                'building_area_min', 'building_area_max', 'price_min', 'price_max', 'price_basis', 'rent_price_min',
                'rent_price_max', 'rent_price_basis', 'facing', 'requirements')
@@ -417,11 +438,19 @@ def user_message(item):
             "Return only the JSON object.")
 
 
-def messages_for(item):
+def system_text(item):
+    """The system prompt of one pair: the run's system prompt, the pair's sales strict mode (review-v6), then the run's
+    additional instructions."""
     system = item.get('system_prompt', SYSTEM_PROMPT)
+    if rules := strict_rules((item.get('hints') or {}).get('knowledge')):
+        system += '\n\n' + rules
     if item.get('custom_prompt'):
         system += '\n\nAdditional review instructions:\n' + item['custom_prompt']
-    return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user_message(item)}]
+    return system
+
+
+def messages_for(item):
+    return [{'role': 'system', 'content': system_text(item)}, {'role': 'user', 'content': user_message(item)}]
 
 
 def approx_tokens(text):
@@ -927,7 +956,8 @@ def plan_steps(conn, scope):
     if decision:  # no text output: input tokens only
         tokens_in, tokens_out = sum(decision_tokens(item) for item in calls), 0
     else:
-        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(user_message(item)) for item in calls)
+        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')))
+                        + approx_tokens(user_message(item)) for item in calls)
         tokens_out = OUTPUT_TOKENS_GUESS * len(calls)
     info = model_info(scope.model, conn)
     pricing = info.get('pricing')

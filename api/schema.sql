@@ -437,6 +437,12 @@ ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS land_down_pct numeric CHEC
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS land_up_pct numeric CHECK (land_up_pct BETWEEN 0 AND 100);
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_down_pct numeric CHECK (building_down_pct BETWEEN 0 AND 100);
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_up_pct numeric CHECK (building_up_pct BETWEEN 0 AND 100);
+-- Strict mode of one sales number (prompt review-v6, off by default): strict location = only the city/area the buyer named,
+-- no nearby alternatives; strict size = a single number is a target, larger than the tolerance is a reject too. Free-text
+-- instructions are added to every AI Review prompt of this sales number's pairs. Only AI Review reads them.
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS strict_location boolean NOT NULL DEFAULT false;
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS strict_size boolean NOT NULL DEFAULT false;
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS review_instructions text CHECK (char_length(review_instructions) <= 2000);
 CREATE TABLE IF NOT EXISTS xm.stock_log (
  id bigserial PRIMARY KEY,
  company_id text NOT NULL DEFAULT current_setting('xm.workspace_id'),

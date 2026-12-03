@@ -236,7 +236,9 @@ export type ImportRow = {
 
 /** AI Review tolerances a watchlist sales number may set, in % (null = the company's Warm allowance). Matching ignores them. */
 export type SalesPreferenceField = 'price_up_pct' | 'land_down_pct' | 'land_up_pct' | 'building_down_pct' | 'building_up_pct';
-export type SalesPreferences = Record<SalesPreferenceField, number | null>;
+/** Strict mode (AI Review prompt review-v6, off by default): strict location, strict size and free-text instructions. */
+export type SalesStrictMode = { strict_location?: boolean; strict_size?: boolean; review_instructions?: string | null };
+export type SalesPreferences = Record<SalesPreferenceField, number | null> & SalesStrictMode;
 
 export type StockTracked = {
   phone: string;

@@ -20,6 +20,25 @@ The first panel in Settings → Matching lets the platform administrator set ind
 
 Allowed presets: `today`, `today_yesterday`, `last_3_days`, `last_7_days`, `last_14_days`, `last_1_month`, `last_3_months`, `all`. Day ranges include today in WIB (3 days = today and the previous 2 days). Month ranges count back by calendar months, clamping to the last valid day. Actual dates are calculated when the page opens, so saved defaults do not become fixed historical dates. An unset value preserves each page's earlier defaults. Deploy API, worker and UI together; the schema adds a nullable JSONB column without changing existing company selections.
 
+## Strict mode per sales number (3 December 2026, prompt `review-v6`)
+
+Some sales people need exact matches: a buyer who asks for Sidoarjo must never get a Kota Batu listing, and "LT 1000" must never get LT 12.000 (point 6 of the standard prompt says larger is fine without a stated maximum). Until now this needed a saved "Additional instructions" prompt picked by hand per run. Strict mode makes it automatic per sales number.
+
+- **Where.** Settings → Sales watchlist → **Edit preference**, section "Strict mode": two switches and one optional textarea (max 2000 characters). Off by default. The watchlist row summary shows "Strict location", "Strict size" and "Instructions" next to the tolerances.
+  - *Strict location:* only the city/area the buyer named, no nearby alternatives.
+  - *Strict size:* a single number is a target; larger than the tolerance is a reject too.
+  - *Instructions for AI Review:* free text added to every AI Review of this sales number's pairs.
+- **Which sales counts.** The same sales number whose tolerances apply (`tolerance_for`): the buyer's sales first, else the listing's sales. A number with only strict mode (no tolerances) also counts as "has a preference"; its tolerance numbers then follow the company setting.
+- **Prompt.** COMPANY KNOWLEDGE gets `Strict location: yes (preference of the buyer's sales): …` and/or `Strict size: yes (…): …`. The system prompt of that pair gets a "Sales strict mode" block after the standard rules (before the run's Additional instructions): strict location = the listing must be in the named city/regency, and the district/cluster when named; no nearby alternatives and no "Need buyer approval" for location; areas the buyer allows ("bisa luar …", "atau dekat …", "tidak harus …") still fit. Strict size = one number is target ± the LT/LB tolerance both ways; a range a–b uses the tolerance below a and above b; "min X" allows at most +50 %; outside = reject. Instructions follow as `Sales instructions:`.
+- **Other pairs unchanged.** A pair whose sales has no strict mode gets exactly the `review-v5` system prompt, knowledge block and cache key (a test pins the prompt hash). The version bump to `review-v6` only means older cached answers are not reused.
+- **Cache.** The switches and the instructions are part of `input_hash`; changing them gives a fresh answer.
+- **Audit.** `ai_reviews.hints.knowledge.tolerances` keeps `strict_location`, `strict_size` and `review_instructions` when they applied.
+- **API.** `GET /stock/overview` adds `strict_location`, `strict_size` (false) and `review_instructions` (null) to each tracked number's `preferences`. `PUT /stock/tracked/preferences` accepts the same three fields (omitted = off / none; blank instructions are stored as null; over 2000 characters = 422).
+- **Not covered.** Decision models (`jev-d2`) do not read COMPANY KNOWLEDGE, so strict mode does not reach them. Not yet measured with the paid eval.
+- **Deploy.** Additive: `strict_location` and `strict_size` (boolean NOT NULL DEFAULT false) and `review_instructions` (text, ≤ 2000) on `xm.tracked_sales`, created by `api/schema.sql`. Deploy API, worker and UI together.
+
+Regression coverage: `test_review_context.py` (`StrictModeTests`: precedence, knowledge lines, cache key, unchanged prompt without strict mode, rule order), `test_review_tracker_update.py` (save, read back, blank instructions, length limit, clear).
+
 ## Forced matches fixed (2 December 2026, prompt `review-v5`)
 
 An owner check of two AI-Approved exports (80 approved pairs, 23 PDFs) found 19 pairs a careful agent would not send. The causes:

@@ -7,6 +7,9 @@ alternatives the company accepts. ``Knowledge`` loads that data once per run pla
 
 Prompt review-v4 adds the tolerances: the company's Warm allowances (match_settings), or the AI Review preferences of a
 sales number on the company's Sales watchlist (xm.tracked_sales). The matching engine never reads those preferences.
+
+Prompt review-v6 adds the strict mode of a watchlist sales number (strict location, strict size, free-text instructions).
+It is off by default; a pair whose chosen sales has none of it gets exactly the review-v5 knowledge, prompt and cache key.
 """
 import re
 
@@ -30,6 +33,10 @@ _DEVELOPMENT = re.compile(r'^Same development \((?P<area>.+?)\); exact cluster n
 # AI Review tolerances a sales number on the watchlist may set (xm.tracked_sales columns, %). Cheaper than the budget is
 # always fine for AI Review, so there is no "price below" preference.
 PREFERENCE_FIELDS = ('price_up_pct', 'land_down_pct', 'land_up_pct', 'building_down_pct', 'building_up_pct')
+# Strict mode of a watchlist sales number (prompt review-v6; xm.tracked_sales columns, default off / NULL).
+STRICT_FIELDS = ('strict_location', 'strict_size')
+INSTRUCTIONS_FIELD = 'review_instructions'
+MAX_INSTRUCTIONS = 2000
 _NEAR_AREA = re.compile(r'^Listing area (?P<area>.+?) is near (?P<source>.+?); exact cluster not confirmed')
 
 
@@ -42,12 +49,25 @@ def company_tolerances(settings):
             'building_down_pct': building_down, 'building_up_pct': building_up}
 
 
+def strict_preferences(row):
+    """The strict mode of one tracked_sales row: {'strict_location': True, 'strict_size': True, 'review_instructions': '…'},
+    only the parts that are on or filled (an empty dict when the number has no strict mode)."""
+    values = {field: True for field in STRICT_FIELDS if row.get(field)}
+    instructions = (row.get(INSTRUCTIONS_FIELD) or '').strip()
+    if instructions:
+        values[INSTRUCTIONS_FIELD] = instructions
+    return values
+
+
 def sales_preferences(conn, company):
-    """{phone: {field: %}} for the watchlist numbers with at least one AI Review preference (unset fields left out)."""
-    rows = conn.execute('SELECT phone, ' + ', '.join(PREFERENCE_FIELDS) + ' FROM xm.tracked_sales WHERE company_id=%s', (company,)).fetchall()
+    """{phone: {field: value}} for the watchlist numbers with at least one AI Review preference: tolerances in % and the
+    strict mode (unset tolerances, switches that are off and empty instructions left out)."""
+    rows = conn.execute('SELECT phone, ' + ', '.join((*PREFERENCE_FIELDS, *STRICT_FIELDS, INSTRUCTIONS_FIELD))
+                        + ' FROM xm.tracked_sales WHERE company_id=%s', (company,)).fetchall()
     out = {}
     for row in rows:
         values = {field: float(row[field]) for field in PREFERENCE_FIELDS if row.get(field) is not None}
+        values.update(strict_preferences(row))
         if values:
             out[row['phone']] = values
     return out
@@ -165,7 +185,8 @@ class Knowledge:
 
     def tolerance_for(self, buyer_phones=(), listing_phones=()):
         """The pair's tolerances: the preferences of the buyer's sales number when it has any, else those of the listing's
-        sales number, else the company's. A preference that is not set takes the company value. ``phone`` is kept for
+        sales number, else the company's. A preference that is not set takes the company value. The strict mode
+        (review-v6) comes from the same sales number and is left out when that number has none. ``phone`` is kept for
         audit only; the prompt never shows it."""
         values, source, phone = dict(self.company_tolerances), 'company', None
         for side, phones in (('buyer_sales', buyer_phones), ('listing_sales', listing_phones)):
@@ -192,9 +213,17 @@ class Knowledge:
 
 
 def tolerance_values(knowledge):
-    """The tolerance numbers the prompt shows (part of the cache key), or None for knowledge without them."""
+    """The tolerance numbers the prompt shows (part of the cache key), or None for knowledge without them. The strict
+    mode is added only when it is on, so pairs without it keep the review-v5 key."""
     tolerance = (knowledge or {}).get('tolerances')
-    return {field: tolerance[field] for field in (*PREFERENCE_FIELDS, 'hot_floor_pct')} if tolerance else None
+    if not tolerance:
+        return None
+    return {**{field: tolerance[field] for field in (*PREFERENCE_FIELDS, 'hot_floor_pct')}, **strict_preferences(tolerance)}
+
+
+def strict_mode(knowledge):
+    """The strict mode of the pair's chosen sales from its knowledge ({} when off, for older runs and other sales)."""
+    return strict_preferences((knowledge or {}).get('tolerances') or {})
 
 
 _TOLERANCE_SOURCE = {'company': 'company setting', 'buyer_sales': "preference of the buyer's sales",
@@ -222,6 +251,12 @@ def knowledge_text(knowledge):
                                                   if knowledge['buyer_strict'] else 'no')]
     if knowledge.get('tolerances'):
         lines.append(tolerance_text(knowledge['tolerances']))
+        strict = strict_mode(knowledge)
+        source = _TOLERANCE_SOURCE.get(knowledge['tolerances'].get('source'), 'company setting')
+        if strict.get('strict_location'):
+            lines.append(f'Strict location: yes ({source}): only the city/area the buyer named, no nearby alternatives')
+        if strict.get('strict_size'):
+            lines.append(f'Strict size: yes ({source}): a single number is a target; larger than the tolerance is a reject too')
     if knowledge['exclusions']:
         lines.append('Buyer excludes: ' + ', '.join(map(str, knowledge['exclusions'])))
     if knowledge['glossary']:

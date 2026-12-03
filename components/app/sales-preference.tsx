@@ -3,11 +3,12 @@
 /*
  * "Edit preference" on the Sales watchlist: a dialog with the AI Review tolerances of one sales number
  * (PUT /stock/tracked/preferences). Only AI Review reads them, for pairs with this number's buyers or listings;
- * matching keeps the company setting. An empty field follows the company setting.
+ * matching keeps the company setting. An empty field follows the company setting. The strict mode (switches and
+ * instructions, prompt review-v6) is off by default and adds strict location / size rules to this number's pairs.
  */
 
 import { useState } from 'react';
-import { Button, Input, Label, Modal, TextField } from '@heroui/react';
+import { Button, Input, Label, Modal, Switch, TextArea, TextField } from '@heroui/react';
 import { Notice } from '@/components/app/primitives';
 import { decimal, formatPhone } from '@/lib/format';
 import type { SalesPreferenceField, SalesPreferences } from '@/lib/types';
@@ -25,11 +26,28 @@ const SHORT: Record<SalesPreferenceField, string> = {
 };
 
 const pct = (value: number) => `${decimal(value, 2)}%`;
+export const MAX_INSTRUCTIONS = 2000;
+type StrictField = 'strict_location' | 'strict_size';
+const STRICT: { key: StrictField; label: string; help: string; short: string }[] = [
+  { key: 'strict_location', label: 'Strict location', short: 'Strict location',
+    help: 'Only the city/area the buyer named, no nearby alternatives. Areas the buyer allows (“bisa luar …”) still count.' },
+  { key: 'strict_size', label: 'Strict size', short: 'Strict size',
+    help: 'A single number is a target; larger than the tolerance is a reject too. Uses the LT and LB tolerances above in both directions.' },
+];
 
-/** "Price +20% · LT −7.5%" for the preferences that are set, or '' when the number follows the company setting. */
+/** "Price +20% · LT −7.5% · Strict location · Instructions" for what is set, or '' when the number follows the company setting. */
 export function preferenceSummary(preferences?: SalesPreferences | null) {
   if (!preferences) return '';
-  return PREFERENCE_FIELDS.filter((field) => preferences[field] != null).map((field) => SHORT[field] + pct(preferences[field] as number)).join(' · ');
+  return [
+    ...PREFERENCE_FIELDS.filter((field) => preferences[field] != null).map((field) => SHORT[field] + pct(preferences[field] as number)),
+    ...STRICT.filter((item) => preferences[item.key]).map((item) => item.short),
+    ...(preferences.review_instructions?.trim() ? ['Instructions'] : []),
+  ].join(' · ');
+}
+
+/** True when anything differs from the company setting (a tolerance, a strict switch or instructions). */
+export function hasPreference(preferences?: SalesPreferences | null) {
+  return preferenceSummary(preferences) !== '';
 }
 
 const parse = (text: string) => (text.trim() === '' ? null : Number(text.trim().replace(',', '.')));
@@ -59,16 +77,24 @@ function PreferenceForm({ sales, company, busy, onSubmit }: {
   const [text, setText] = useState<Record<SalesPreferenceField, string>>(() => Object.fromEntries(
     PREFERENCE_FIELDS.map((field) => [field, initial?.[field] != null ? String(initial[field]) : '']),
   ) as Record<SalesPreferenceField, string>);
+  const [strict, setStrict] = useState<Record<StrictField, boolean>>(() => ({
+    strict_location: !!initial?.strict_location, strict_size: !!initial?.strict_size,
+  }));
+  const [instructions, setInstructions] = useState(initial?.review_instructions ?? '');
   const [tried, setTried] = useState(false);
-  const values = Object.fromEntries(PREFERENCE_FIELDS.map((field) => [field, parse(text[field])])) as SalesPreferences;
+  const values = {
+    ...Object.fromEntries(PREFERENCE_FIELDS.map((field) => [field, parse(text[field])])),
+    ...strict, review_instructions: instructions.trim() || null,
+  } as SalesPreferences;
+  const tooLong = instructions.trim().length > MAX_INSTRUCTIONS;
   const problem = PREFERENCE_FIELDS.some((field) => invalid(values[field]));
-  const filled = PREFERENCE_FIELDS.some((key) => text[key].trim() !== '');
+  const filled = PREFERENCE_FIELDS.some((key) => text[key].trim() !== '') || strict.strict_location || strict.strict_size || instructions.trim() !== '';
   // Matching finds pairs with the company allowance, so AI Review never sees pairs beyond it.
   const wider = company ? PREFERENCE_FIELDS.filter((field) => values[field] != null && !invalid(values[field]) && (values[field] as number) > company[field]) : [];
 
   async function submit() {
     setTried(true);
-    if (problem) return;
+    if (problem || tooLong) return;
     await onSubmit(values);
   }
 
@@ -108,12 +134,38 @@ function PreferenceForm({ sales, company, busy, onSubmit }: {
             </div>
           </fieldset>
         ))}
+        <fieldset className="space-y-3">
+          <legend className="text-sm font-semibold text-foreground">Strict mode</legend>
+          <p className="text-caption text-muted">For a sales person who needs exact matches. Off by default; AI Review then follows the normal rules.</p>
+          {STRICT.map((item) => (
+            <Switch key={item.key} isSelected={strict[item.key]} isDisabled={busy}
+              onChange={(next) => setStrict((current) => ({ ...current, [item.key]: next }))}>
+              <Switch.Content>
+                <Switch.Control><Switch.Thumb /></Switch.Control>
+                <span className="text-sm font-semibold">{item.label}
+                  <span className="mt-0.5 block font-normal text-muted">{item.help}</span></span>
+              </Switch.Content>
+            </Switch>
+          ))}
+          <TextField value={instructions} onChange={setInstructions} fullWidth isDisabled={busy} isInvalid={tried && tooLong}>
+            <Label className="text-sm font-semibold">Instructions for AI Review <span className="font-normal text-muted">(optional)</span></Label>
+            <TextArea rows={3} placeholder={'e.g. Never offer listings outside Sidoarjo.'} />
+          </TextField>
+          <p className={`text-caption tabular-nums ${tooLong ? 'text-danger' : 'text-muted'}`}>
+            Added to every AI Review of this sales number’s pairs. {instructions.trim().length}/{MAX_INSTRUCTIONS} characters.
+          </p>
+        </fieldset>
         {filled && (
           <Button size="sm" variant="tertiary" isDisabled={busy}
-            onPress={() => setText(Object.fromEntries(PREFERENCE_FIELDS.map((key) => [key, ''])) as Record<SalesPreferenceField, string>)}>
+            onPress={() => {
+              setText(Object.fromEntries(PREFERENCE_FIELDS.map((key) => [key, ''])) as Record<SalesPreferenceField, string>);
+              setStrict({ strict_location: false, strict_size: false });
+              setInstructions('');
+            }}>
             Clear all (use company setting)
           </Button>
         )}
+        {tried && tooLong && <p className="text-sm font-medium text-danger" role="alert">Keep the instructions to {MAX_INSTRUCTIONS} characters or fewer.</p>}
         {tried && problem && <p className="text-sm font-medium text-danger" role="alert">Use a percentage from 0 to 100, or leave the field empty.</p>}
         {wider.length > 0 && company && (
           <Notice status="warning" title="Wider than the company setting">
