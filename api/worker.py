@@ -23,6 +23,16 @@ is the single loop it always was. With N > 1 lane 0 (the main thread) is that lo
 maintenance and import jobs; exports, MCP file cleanup and the Jev review thread run once per process, and so
 exports still wait behind a long job of lane 0.
 
+Nightly full recompute. With ``XM_INCREMENTAL_MATCHING=on`` the matches of a company drift a little from a full run (a new
+point that displaces an old Qdrant hit; see matching_incremental). When lane 0 has nothing else to do it runs one
+full recompute (no reindex) per company between 01:00 and 05:00 Asia/Jakarta, for each company whose state shows an
+incremental run since its last full run, so a company is cleaned once a night and only when it needs it. It is the
+company lease plus no queued or processing job (checked before and again under the lease); ``xm.matching_state``
+(last_full_at, nightly_attempt_at) says what is due and what was tried tonight, so a failing company is tried once a
+night, not every poll. It is a plain call of ``recompute_matches`` from the worker, not a queued job: it shows
+nowhere in the job lists and clears no "results out of date" flag, which only a reindex may do. A job queued meanwhile
+waits for it (up to the length of a full run).
+
 Operating notes.
 - Roll out: deploy with the default, then set ``XM_WORKER_LANES=2`` and restart the worker. Unset it to roll back.
 - Each running job holds one extra database connection (the lease) next to its own. Count about 3 per lane.
@@ -40,6 +50,9 @@ from contextlib import suppress
 import psycopg
 from psycopg.rows import dict_row
 
+from datetime import datetime, time as day_time
+
+from analysis_window import WIB
 from db import connect, database_url, ensure_schema, startup_lock
 from tenant import workspace_scope
 from ingest import process_import
@@ -275,6 +288,88 @@ def process_maintenance():
     return True
 
 
+NIGHT_START_HOUR, NIGHT_END_HOUR = 1, 5     # Asia/Jakarta, [start, end)
+NIGHTLY_CHECK_SECONDS = 300
+
+
+def in_nightly_window(now=None) -> bool:
+    now = (now or datetime.now(WIB)).astimezone(WIB)
+    return NIGHT_START_HOUR <= now.hour < NIGHT_END_HOUR
+
+
+def night_start(now=None) -> datetime:
+    """Start of the nightly window the moment ``now`` is in (an attempt before it belongs to an earlier night)."""
+    now = (now or datetime.now(WIB)).astimezone(WIB)
+    return datetime.combine(now.date(), day_time(NIGHT_START_HOUR), tzinfo=WIB)
+
+
+_DUE_SQL = """SELECT s.company_id FROM xm.matching_state s
+  WHERE s.last_incremental_at IS NOT NULL AND (s.last_full_at IS NULL OR s.last_incremental_at > s.last_full_at)
+    AND (s.nightly_attempt_at IS NULL OR s.nightly_attempt_at < %s)
+    AND NOT EXISTS (SELECT 1 FROM xm.imports i WHERE i.company_id=s.company_id AND i.status IN ('queued','processing'))
+    AND NOT EXISTS (SELECT 1 FROM xm.maintenance_jobs j WHERE j.company_id=s.company_id AND j.status IN ('queued','processing'))
+  {only} ORDER BY s.last_incremental_at"""
+
+
+def nightly_due(conn, now=None, company_id=None):
+    """Companies whose last matching run was incremental, not yet tried tonight and with no job queued or running."""
+    sql = _DUE_SQL.format(only='AND s.company_id=%s' if company_id else '')
+    params = (night_start(now), company_id) if company_id else (night_start(now),)
+    return [row['company_id'] for row in conn.execute(sql, params).fetchall()]
+
+
+def process_nightly(now=None) -> bool:
+    """Run the scheduled full recompute of one company when it is due (see the module docstring); True when one ran."""
+    from matcher import incremental_mode, recompute_matches
+    if incremental_mode() != 'on' or not in_nightly_window(now):
+        return False
+    conn = _lease_connection()
+    try:
+        if not conn.execute("SELECT to_regclass('xm.matching_state') IS NOT NULL AS ok").fetchone()['ok']:
+            return False
+        companies = nightly_due(conn, now)
+    finally:
+        conn.close()
+    for company_id in companies:
+        lease = try_lease(company_id)
+        if lease is None:        # a job of the company is running
+            continue
+        try:
+            conn = _lease_connection()
+            try:
+                if not nightly_due(conn, now, company_id):    # a job was queued, or it ran, between the list and the lease
+                    continue
+                conn.execute('UPDATE xm.matching_state SET nightly_attempt_at=%s WHERE company_id=%s', (now or datetime.now(WIB), company_id))
+            finally:
+                conn.close()
+            print(f'Nightly full recompute of {company_id} started.', flush=True)
+            try:
+                matches = recompute_matches(company_id, source='recompute')
+                print(f'Nightly full recompute of {company_id}: {matches} matches.', flush=True)
+            except Exception as exc:
+                print(f'Nightly full recompute of {company_id} failed: {exc}', flush=True)
+            return True
+        finally:
+            lease.release()
+    return False
+
+
+_next_nightly_check = 0.0
+
+
+def nightly_tick() -> bool:
+    """``process_nightly`` at most every NIGHTLY_CHECK_SECONDS; never raises."""
+    global _next_nightly_check
+    if time.monotonic() < _next_nightly_check:
+        return False
+    _next_nightly_check = time.monotonic() + NIGHTLY_CHECK_SECONDS
+    try:
+        return process_nightly()
+    except Exception as exc:
+        print(f'Nightly check failed: {exc}', flush=True)
+        return False
+
+
 def requeue_orphans(quiet=False):
     """Put 'processing' jobs back in the queue when no worker holds their company's lease; returns how many.
 
@@ -352,6 +447,8 @@ def run_lane(lane=0, stop=None):
         if job_id:
             run_import_job(job_id)
         elif primary and process_next_export():
+            continue
+        elif primary and nightly_tick():
             continue
         else:
             time.sleep(float(os.getenv("WORKER_POLL_SECONDS", POLL_SECONDS_DEFAULT)))
