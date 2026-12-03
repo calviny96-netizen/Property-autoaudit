@@ -1,7 +1,11 @@
+import http.client
+import io
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
+import urllib.parse
 import time
 
 from embedding import VECTOR_SIZE
@@ -34,6 +38,65 @@ def _request(method: str, path: str, payload=None, timeout: int = 20):
     raise last_error
 
 
+# Keep-alive: a thread opts in (the matching prefetch workers do) and then reuses one connection for its queries,
+# instead of a new TCP connection per call. Other threads and callers keep using _request unchanged.
+_local = threading.local()
+
+
+def enable_keepalive() -> None:
+    _local.keepalive = True
+
+
+def _proxied() -> bool:
+    """urllib honours *_proxy variables; the plain http.client connection would not, so it steps aside then."""
+    parts = urllib.parse.urlsplit(QDRANT_URL)
+    return bool(urllib.request.getproxies().get(parts.scheme)) and not urllib.request.proxy_bypass(parts.hostname or '')
+
+
+def _drop_connection() -> None:
+    conn = getattr(_local, 'conn', None)
+    _local.conn = None
+    if conn is not None:
+        conn.close()
+
+
+def _request_keepalive(method: str, path: str, payload=None, timeout: int = 20):
+    """_request over a per-thread persistent connection: same retries, backoff, HTTPError and result."""
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    parts = urllib.parse.urlsplit(QDRANT_URL)
+    last_error = None
+    reconnected = False
+    attempt = 0
+    while attempt < 5:
+        conn = getattr(_local, 'conn', None)
+        reused = conn is not None and conn.sock is not None
+        if conn is None:
+            connection = http.client.HTTPSConnection if parts.scheme == 'https' else http.client.HTTPConnection
+            conn = _local.conn = connection(parts.hostname, parts.port, timeout=timeout)
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, parts.path + path, body=body, headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = response.read()
+        except (http.client.HTTPException, OSError) as exc:
+            _drop_connection()
+            last_error = exc
+            if reused and not reconnected and isinstance(exc, (ConnectionError, http.client.BadStatusLine)):
+                # The server closed an idle connection: reopening it is not a failed attempt.
+                reconnected = True
+                continue
+            if attempt < 4:
+                time.sleep(2 ** attempt)
+            attempt += 1
+            continue
+        if response.status >= 400:
+            raise urllib.error.HTTPError(f"{QDRANT_URL}{path}", response.status, response.reason, response.headers, io.BytesIO(data))
+        return json.loads(data.decode("utf-8"))
+    raise last_error
+
+
 def ensure_collection() -> None:
     created = False
     try:
@@ -50,6 +113,18 @@ def ensure_collection() -> None:
     if created:
         for field, schema in (("company_id", "keyword"), ("document_type", "keyword"), ("categories", "keyword"), ("active", "bool"), ("agent_name", "keyword")):
             _request("PUT", f"/collections/{COLLECTION}/index?wait=true", {"field_name": field, "field_schema": schema})
+
+
+def ensure_purpose_index() -> bool:
+    """Payload index on transaction_type: the purpose filter of ``query`` then no longer reads payloads from disk.
+
+    An existing index is left alone. The build runs in Qdrant in the background (wait=false), so a big
+    collection does not hold up startup. Returns True when it asked for the index."""
+    schema = _request("GET", f"/collections/{COLLECTION}").get("result", {}).get("payload_schema", {})
+    if "transaction_type" in schema:
+        return False
+    _request("PUT", f"/collections/{COLLECTION}/index?wait=false", {"field_name": "transaction_type", "field_schema": "keyword"})
+    return True
 
 
 def upsert(points: list[dict]) -> int:
@@ -84,7 +159,8 @@ def query(vector: list[float], document_type: str | None = None, category: str |
     if transaction_types:
         # Purpose first: semantic slots go only to listings whose purpose can match.
         conditions.append({"key": "transaction_type", "match": {"any": list(transaction_types)}})
-    result = _request(
+    send = _request_keepalive if getattr(_local, 'keepalive', False) and not _proxied() else _request
+    result = send(
         "POST",
         f"/collections/{COLLECTION}/points/query",
         {"query": vector, "filter": {"must": conditions}, "limit": min(limit, 50), "with_payload": True},
