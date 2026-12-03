@@ -134,7 +134,10 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
       if (!attempt.current || attempt.current.scope !== fingerprint) attempt.current = { scope: fingerprint, id: crypto.randomUUID() };
       const run = await progressCall<JevRun>('/ai/review-runs', { ...scope, request_id: attempt.current.id }, 'run');
       attempt.current = null;
-      toast.success('AI Review started', { description: `${countLabel(run.total, 'pair')} are being reviewed. You can leave this page.` });
+      const parts = run.batches && run.batches.length > 1 ? run.batches : null;
+      toast.success('AI Review started', { description: parts
+        ? `${countLabel(parts.reduce((sum, batch) => sum + batch.total, 0), 'pair')} in ${parts.length} reviews: sales with their own preference are reviewed separately. You can leave this page.`
+        : `${countLabel(run.total, 'pair')} are being reviewed. You can leave this page.` });
       onStarted(run);
     } catch (reason) { setStartError(errorMessage(reason, 'The review could not be started. Please try again.')); } finally { setStarting(false); credits.reload(); }
   }
@@ -338,6 +341,12 @@ function EstimateBox({ estimate, error, onRetry, unit }: { estimate?: JevEstimat
           {estimate.price_varies
             ? <> · <strong className="font-semibold text-foreground">price not known yet</strong> for this model; the real cost from OpenRouter shows while the review runs.</>
             : <> · about <strong className="font-semibold text-foreground tabular-nums">{usd(estimate.cost, true)}</strong>.</>}
+        </p>
+      )}
+      {estimate.sales_batches && estimate.sales_batches.length > 0 && (
+        <p className="text-caption text-muted">
+          Split into {countLabel(estimate.sales_batches.length, 'review')}, each with its own rules (one credit in total):{' '}
+          {estimate.sales_batches.map((batch) => `${batch.label} (${countLabel(batch.pairs, 'pair')})`).join(', ')}.
         </p>
       )}
       {estimate.capped && (

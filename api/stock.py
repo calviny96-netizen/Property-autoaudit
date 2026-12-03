@@ -16,7 +16,7 @@ from auth import current_user
 from db import connect
 from entities import GROUP_KEY
 from parser import normalize_phone
-from review_context import PREFERENCE_FIELDS, company_tolerances
+from review_context import INSTRUCTIONS_FIELD, MAX_INSTRUCTIONS, PREFERENCE_FIELDS, STRICT_FIELDS, company_tolerances
 from tenant import workspace_id
 from runtime_cache import invalidate_stats
 from sheet_import import MAX_BYTES, SheetImportError, read_sheets
@@ -115,7 +115,7 @@ class TrackedPayload(BaseModel):
 
 def _overview(conn, company_id):
     tracked_rows = conn.execute(
-        'SELECT phone, label, created_at, ' + ', '.join(PREFERENCE_FIELDS) + ' FROM xm.tracked_sales WHERE company_id = %s ORDER BY created_at, phone',
+        'SELECT phone, label, created_at, ' + ', '.join((*PREFERENCE_FIELDS, *STRICT_FIELDS, INSTRUCTIONS_FIELD)) + ' FROM xm.tracked_sales WHERE company_id = %s ORDER BY created_at, phone',
         (company_id,)).fetchall()
     phones = [row['phone'] for row in tracked_rows]
     counts = phone_counts(conn, company_id, phones)
@@ -145,7 +145,8 @@ def _overview(conn, company_id):
             'counts': {**c, 'total': c['ready'] + c['on_hold'] + c['sold']},
             'new_7d': extra.get('new_7d') or 0, 'last_posted_at': extra.get('last_posted_at'),
             'history': spark.get(row['phone'], []), 'tracked_since': row['created_at'],
-            'preferences': {field: float(row[field]) if row[field] is not None else None for field in PREFERENCE_FIELDS},
+            'preferences': {**{field: float(row[field]) if row[field] is not None else None for field in PREFERENCE_FIELDS},
+                            **{field: bool(row[field]) for field in STRICT_FIELDS}, INSTRUCTIONS_FIELD: row[INSTRUCTIONS_FIELD]},
         })
     totals = {key: sum(item['counts'][key] for item in items) for key in (*STATUS_KEYS, 'total')}
     last = conn.execute('SELECT max(logged_at) AS at FROM xm.stock_log WHERE company_id = %s', (company_id,)).fetchone()
@@ -305,12 +306,16 @@ def edit_tracked(payload: TrackedEdit):
 
 
 class TrackedPreferences(BaseModel):
-    """AI Review tolerances of one sales number in % (0–100); null = follow the company's setting."""
+    """AI Review tolerances of one sales number in % (0–100); null = follow the company's setting. The strict mode
+    (prompt review-v6) is off unless sent: strict location, strict size and free-text instructions for every pair."""
     price_up_pct: float | None = Field(default=None, ge=0, le=100)
     land_down_pct: float | None = Field(default=None, ge=0, le=100)
     land_up_pct: float | None = Field(default=None, ge=0, le=100)
     building_down_pct: float | None = Field(default=None, ge=0, le=100)
     building_up_pct: float | None = Field(default=None, ge=0, le=100)
+    strict_location: bool = False
+    strict_size: bool = False
+    review_instructions: str | None = Field(default=None, max_length=MAX_INSTRUCTIONS)
 
 
 class TrackedPreferenceEdit(BaseModel):
@@ -324,12 +329,14 @@ def save_preferences(payload: TrackedPreferenceEdit):
     reads them, so matches stay as they are and nothing needs reprocessing. Company admins only (access.py)."""
     phone = normalize_phone(payload.phone)
     values = payload.preferences.model_dump()
+    values[INSTRUCTIONS_FIELD] = (values[INSTRUCTIONS_FIELD] or '').strip() or None  # blank = no instructions
+    fields = (*PREFERENCE_FIELDS, *STRICT_FIELDS, INSTRUCTIONS_FIELD)
     company_id = workspace_id()
     with connect() as conn:
         _lock_watchlist(conn)
         updated = conn.execute(
-            'UPDATE xm.tracked_sales SET ' + ', '.join(f'{field}=%s' for field in PREFERENCE_FIELDS) + ' WHERE company_id=%s AND phone=%s',
-            (*(values[field] for field in PREFERENCE_FIELDS), company_id, phone)).rowcount
+            'UPDATE xm.tracked_sales SET ' + ', '.join(f'{field}=%s' for field in fields) + ' WHERE company_id=%s AND phone=%s',
+            (*(values[field] for field in fields), company_id, phone)).rowcount
         if not updated:
             raise HTTPException(404, 'This number is not on the watchlist.')
         conn.commit()
