@@ -260,6 +260,20 @@ class UniverseTests(FastMatchingCase):
             self.assertIn(canonical, {doc for doc, _ in items})
             self.assertEqual(canonical, min(doc for doc, _ in items))
 
+    def test_a_load_without_members_is_otherwise_the_same(self):
+        from analysis_window import window_start
+        from db import connect
+        from matching_scope import load_matching_scope
+        with workspace_scope(self.company_id), connect() as conn:
+            scope = load_matching_scope(conn, self.company_id)
+            window = window_start(conn, self.company_id)
+            full = matcher.load_universe(conn, self.company_id, scope, window)
+            light = matcher.load_universe(conn, self.company_id, scope, window, with_members=False)
+        self.assertEqual(light.members, {})
+        self.assertTrue(full.members)
+        for name in ('requests', 'listings', 'canonical_by_id', 'monitored_ids'):
+            self.assertEqual(getattr(full, name), getattr(light, name), name)
+
     def test_company_scope_matches_the_legacy_grouping(self):
         self.check('company')
 

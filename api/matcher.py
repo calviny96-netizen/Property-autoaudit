@@ -135,7 +135,7 @@ def _scope_columns(scope):
     return ', d.contact_phone, d.contact_phones', ('contact_phone', 'contact_phones')
 
 
-def _stream_groups(conn, company_id, window, scope, document_type, universe):
+def _stream_groups(conn, company_id, window, scope, document_type, universe, with_members):
     """Stream (id, canonical id, created_at, scope columns) of the in-window active documents of one type.
 
     Fills ``universe`` (canonical_by_id for listings, members, monitored_ids) and returns the sorted canonical ids.
@@ -158,7 +158,8 @@ def _stream_groups(conn, company_id, window, scope, document_type, universe):
             created_at = dates.setdefault(created_at, created_at)
             if listings:
                 universe.canonical_by_id[doc_id] = canonical
-            universe.members.setdefault(canonical, []).append((doc_id, created_at))
+            if with_members:
+                universe.members.setdefault(canonical, []).append((doc_id, created_at))
             if canonical in monitored:
                 continue
             if verdicts is None:
@@ -180,11 +181,13 @@ def _full_rows(conn, ids):
     return rows
 
 
-def load_universe(conn, company_id, scope, window) -> Universe:
-    """The in-window documents grouped by content (the groups ``content_group`` makes), see the module docstring."""
+def load_universe(conn, company_id, scope, window, with_members=True) -> Universe:
+    """The in-window documents grouped by content (the groups ``content_group`` makes), see the module docstring.
+
+    ``members`` costs about 100 MB on 470k documents; a full run does not read it and asks without."""
     universe = Universe([], [], {}, set())
-    request_ids = _stream_groups(conn, company_id, window, scope, 'buyer_request', universe)
-    listing_ids = _stream_groups(conn, company_id, window, scope, 'property_listing', universe)
+    request_ids = _stream_groups(conn, company_id, window, scope, 'buyer_request', universe, with_members)
+    listing_ids = _stream_groups(conn, company_id, window, scope, 'property_listing', universe, with_members)
     universe.requests = _full_rows(conn, request_ids)
     universe.listings = _full_rows(conn, listing_ids)
     return universe
@@ -689,7 +692,7 @@ def _recompute_matches_fast(company_id, limit_per_request, source='recompute', i
         ).fetchone()
         # Only messages inside the analysis window take part; older documents keep their rows but get no matches.
         window = window_start(conn, company_id)
-        universe = load_universe(conn, company_id, scope, window)
+        universe = load_universe(conn, company_id, scope, window, with_members=False)
         requests, listings = universe.requests, universe.listings
         location_index = load_index(conn, company_id)
         radius = location_radius(settings)
@@ -706,8 +709,12 @@ def _recompute_matches_fast(company_id, limit_per_request, source='recompute', i
         pending = []
         prepared = time.monotonic()
         hits_stream = iter_qdrant_hits(requests, company_id)
+        waited = 0.0
         try:
-            for request_number, (request, hits) in enumerate(zip(requests, hits_stream), 1):
+            for request_number, request in enumerate(requests, 1):
+                before = time.monotonic()
+                hits = next(hits_stream)
+                waited += time.monotonic() - before
                 candidates = rank_candidates(match_request(request, index, ctx, hits), limit_per_request)
                 for candidate in candidates:
                     pending.append(match_row(company_id, request, candidate))
@@ -727,7 +734,7 @@ def _recompute_matches_fast(company_id, limit_per_request, source='recompute', i
         finish_matching(conn, company_id, scope=scope, requests=requests, listings=listings, inserted=inserted,
                         source=source, import_id=import_id, agent_name=agent_name, matching_mode=matching_mode,
                         progress=progress)
-        print(f'Matching (fast): load {loaded - started:.1f}s, prepare {prepared - loaded:.1f}s, match {looped - prepared:.1f}s, '
+        print(f'Matching (fast): load {loaded - started:.1f}s, prepare {prepared - loaded:.1f}s, match {looped - prepared:.1f}s (waiting for Qdrant {waited:.1f}s), '
               f'finish {time.monotonic() - looped:.1f}s; {len(requests)} buyers, {len(listings)} listings, '
               f'{inserted} pairs, peak RSS {_peak_rss_mb():.0f} MB', flush=True)
         return inserted
