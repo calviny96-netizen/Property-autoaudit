@@ -20,7 +20,7 @@ from tenant import workspace_id, workspace_scope
 from embedding import embed
 from matcher import recompute_matches
 from parser import parse_message
-from qdrant import ensure_collection
+from qdrant import ensure_collection, ensure_purpose_index
 from qdrant import query as qdrant_query
 from qdrant import status as qdrant_status
 from access import PUBLIC_PATHS, SESSION_PATHS, allowed, denial_message, mcp_allowed
@@ -77,6 +77,11 @@ async def lifespan(_app: FastAPI):
         ensure_collection()
     except Exception as exc:
         print(f"Qdrant collection initialization deferred: {exc}", flush=True)
+    if os.getenv("XM_QDRANT_PURPOSE_INDEX") == "1":
+        try:
+            ensure_purpose_index()
+        except Exception as exc:
+            print(f"Qdrant purpose index deferred: {exc}", flush=True)
     yield
 
 
