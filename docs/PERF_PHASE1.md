@@ -186,3 +186,30 @@ sejak hitung penuh terakhir sudah ada run inkremental. Selisih kecil dari Qdrant
 Opus mengatur dan me-review. Agent Sonnet (effort high) mengerjakan langkah 1, 2 dan 4 paralel di worktree
 terpisah, lalu langkah 3 setelah langkah 2 masuk. Sesudahnya agent lain menjalankan replay data asli dan review
 adversarial.
+
+## 8. Ikut dalam deployment Fase 1 (keputusan 3 Des 2026)
+
+Atas permintaan user, tiga pekerjaan AI Review dan parser dikirim bersama Fase 1. Masing-masing dikerjakan di sesi dan
+branch sendiri dari `origin/main`, lalu digabung ke `perf/phase1` setelah tesnya lulus dan saya review. Belum ada yang
+di-push.
+
+| Pekerjaan | Branch | Isi | Perilaku saat deploy |
+|---|---|---|---|
+| Strict mode per sales | `feat/sales-strict-mode` | Edit preference (modal): strict location, strict size, custom prompt per sales. Prompt `review-v6`: buyer tanpa max dibatasi ukuran yang disebut + toleransi "above" (untuk **semua** sales). Lokasi ketat tetap memakai jarak dan radius company. External AI Review ikut membawa COMPANY KNOWLEDGE. Sales dengan Edit preference diproses di batch terpisah. | `review-v6` langsung berlaku (keputusan user), jadi AI Review lebih banyak reject untuk listing yang jauh lebih besar. Strict flag dan custom prompt default mati per sales. |
+| Perbaikan parser | `fix/parser-size-strict` | "minim 2000- 2500" menyimpan max 2500; "tdk harus surabaya, bisa luar surabaya" tidak lagi dianggap strict. | Berlaku untuk upload baru. Dokumen lama baru berubah setelah reindex. |
+| AI Review: Abaikan Memory Matching + Select All | (dari sesinya) | Checkbox default mati untuk export ulang; Select all / Unselect all di daftar sales. | Default tidak berubah. |
+
+Urutan rollout tambahan, setelah langkah 1 di bagian 5:
+
+1. Deploy semuanya sekaligus. AI Review run berikutnya memakai `review-v6`; jawaban lama tidak dipakai ulang
+   karena versinya naik.
+2. Set Edit preference untuk sales yang butuh aturan ketat (Konig 628165445606), lalu jalankan AI Review. Batch
+   sales itu terpisah dari batch company.
+3. Reindex Konig untuk menerapkan perbaikan parser ke dokumen lama. Lakukan setelah `XM_MATCHING_FAST=1` aktif,
+   supaya hitung penuh yang ikut berjalan tidak makan 40-57 menit.
+
+**Rollback:** strict flag dan custom prompt per sales cukup dikosongkan di Edit preference. Prompt `review-v6` dan
+perbaikan parser di-rollback dengan revert commit-nya.
+
+Konflik yang diperkirakan saat merge: `api/schema.sql` (tabel matching baru vs kolom baru di `tracked_sales`) dan
+mungkin `api/workspace_cache.py`.
