@@ -565,6 +565,8 @@ export type JevDecision = 'recommend' | 'reject' | 'unsure';
 export type JevScope = {
   source?: 'recent' | 'match'; found_from?: string; found_to?: string; custom_prompt?: string; prompt_id?: string;
   model?: string; key_id?: string; directions: JevDirections; statuses: Temperature[]; group_keys?: string[]; max_pairs: number;
+  /** "Ignore Memory Matching": also review pairs that earlier reviews already checked. */
+  ignore_reviewed?: boolean;
   buyer_date_from: string; buyer_date_to: string; listing_date_from: string; listing_date_to: string;
 };
 export type JevEstimate = {

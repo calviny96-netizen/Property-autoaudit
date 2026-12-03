@@ -176,6 +176,7 @@ export function RunView({ runId, reviewId, onBack, onOpenRun }: { runId: string;
                   { label: 'Listings posted', value: dates(payload.listing_date_from, payload.listing_date_to) },
                 ]),
                 { label: 'People', value: payload.group_keys ? countLabel(payload.group_keys.length, 'selected person', 'selected people') : 'Everyone' },
+                ...(payload.ignore_reviewed ? [{ label: 'Memory Matching', value: 'Ignored: pairs reviewed before were reviewed again' }] : []),
                 ...(technical && !external ? [{ label: 'Prompt version', value: run.prompt_version }] : []),
               ]} />
             </Collapsible>

@@ -673,6 +673,9 @@ class ReviewScope(MatchingPeriods):
     statuses: list[Literal['hot', 'warm', 'custom']] = Field(default_factory=lambda: list(STATUS_ORDER), min_length=1, max_length=3)
     group_keys: list[Annotated[str, Field(max_length=1000)]] | None = Field(default=None, max_length=500)
     max_pairs: int = Field(default=100, ge=1, le=MAX_PAIRS)
+    # "Ignore Memory Matching": also take pairs that earlier reviews already finished, so they can be reviewed and
+    # exported again (for example after a prompt change). Answers of the same model and prompt are still reused.
+    ignore_reviewed: bool = False
     request_id: uuid.UUID | None = None
 
     @field_validator('found_from', 'found_to', mode='before')
@@ -850,12 +853,14 @@ def scan_candidates(conn, scope):
     periods = scope.model_dump(include=set(MatchingPeriods.model_fields))
     # Direction-independent public codes survive reindexing. Pending pairs are
     # reserved only while their run is live, so failed/cancelled work can retry.
-    prior = conn.execute("""SELECT DISTINCT
+    # "Ignore Memory Matching" takes finished pairs again; pairs of a live run stay reserved.
+    finished = "" if scope.ignore_reviewed else "a.status='done' OR "
+    prior = conn.execute(f"""SELECT DISTINCT
         CASE WHEN a.direction='buyer' THEN a.source_public_id ELSE a.target_public_id END AS buyer,
         CASE WHEN a.direction='buyer' THEN a.target_public_id ELSE a.source_public_id END AS listing
       FROM xm.ai_reviews a JOIN xm.ai_review_runs r ON r.id=a.run_id
       WHERE a.company_id=current_setting('xm.workspace_id')
-        AND (a.status='done' OR (a.status='pending' AND r.status IN ('queued','running')))
+        AND ({finished}(a.status='pending' AND r.status IN ('queued','running')))
         AND a.source_public_id IS NOT NULL AND a.target_public_id IS NOT NULL""").fetchall()
     reviewed = {(row['buyer'], row['listing']) for row in prior}
     directions = scope.direction_list()
@@ -951,6 +956,22 @@ def review_item(candidate, group_by, position, model, knowledge=None):
             'engine_explanation': list(target.get('explanation') or []), 'buyer_text': buyer_text, 'listing_text': listing_text,
             'hints': hints, 'model': model, 'prompt_version': active_prompt_version(),
             'input_hash': input_hash(buyer_text, listing_text, tolerance_values(hints.get('knowledge')))}
+
+
+@router.get('/review-people')
+def review_people():
+    """The "Only some sales contacts" list at once, before its pair counts arrive from the export plan (which can take a
+    minute on a big company). Sales watchlist grouping: every watchlist number, the keys the plan groups by. Other
+    groupings: ``groups`` is null and the list comes from the plan only."""
+    with connect() as conn:
+        group_by = company_row(conn)['listing_group_by'] or 'sender'
+        if group_by != 'sales':
+            return {'group_by': group_by, 'groups': None}
+        rows = conn.execute("""SELECT phone,label FROM xm.tracked_sales WHERE company_id=current_setting('xm.workspace_id')
+          ORDER BY label NULLS LAST,phone""").fetchall()
+    return {'group_by': group_by, 'groups': [{'key': row['phone'], 'phone': row['phone'],
+                                              'title': workspace_cache.group_title(group_by, row['phone'], row['label'])}
+                                             for row in rows]}
 
 
 def plan_run(conn, scope):
@@ -1162,7 +1183,9 @@ def create_steps(conn, scope, request):
     key_id = resolve_key_id(conn, scope.key_id)
     items, estimate, info = yield from plan_steps(conn, scope)
     if not items:
-        raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.')
+        skipped = '' if scope.ignore_reviewed else (' Pairs that earlier reviews already checked are skipped: tick '
+                                                    '"Ignore Memory Matching" to review them again.')
+        raise HTTPException(400, 'Nothing to review for these filters. Widen the dates or choose more statuses.' + skipped)
     payload = {**scope.stored(), 'json_mode': info.get('json_mode') is not False, 'pricing': info.get('pricing'),
                'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
                'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,

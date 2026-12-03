@@ -2,9 +2,9 @@
 
 import { useMemo, useRef, useState } from 'react';
 import { Button, Input, Label, ListBox, SearchField, Select, TextField, toast } from '@heroui/react';
-import { Bot, Calculator, KeyRound, Play, UsersRound } from 'lucide-react';
+import { Bot, Calculator, History, KeyRound, Play, UsersRound } from 'lucide-react';
 import {
-  Collapsible, EmptyState, ErrorNotice, FilterGroup, Notice, Panel, Segmented, StatusBadge, StatusFilter,
+  Collapsible, EmptyState, ErrorNotice, FilterGroup, LoadingIndicator, Notice, Panel, Segmented, StatusBadge, StatusFilter,
 } from '@/components/app/primitives';
 import { PeriodPicker, periodFor, periodPresets, type Period } from '@/components/app/period-picker';
 import { PromptPicker } from '@/components/ai-review/prompt-picker';
@@ -79,6 +79,8 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const [maxPairs, setMaxPairs] = useState('100');
   // null = every sender / sales contact; a set = only these raw group keys.
   const [picked, setPicked] = useState<Set<string> | null>(null);
+  // "Ignore Memory Matching": off by default, so pairs that earlier reviews already checked are skipped as before.
+  const [ignoreReviewed, setIgnoreReviewed] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
 
@@ -95,7 +97,13 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
     direction: directions === 'property' ? 'property' : 'buyer', combined: directions === 'both',
     statuses: statuses.join(','), ...periods,
   }, signal), [directions, statuses, periods], peopleOpen);
-  const groups = useMemo(() => plan.data?.groups ?? [], [plan.data]);
+  // The Sales watchlist arrives at once; the pair counts per person come from the plan, which can take a minute.
+  const quickPeople = useData((signal) => api.get<ReviewPeople>('/ai/review-people', signal), [], peopleOpen);
+  const groups: PickerGroup[] = useMemo(() => {
+    const counted: PickerGroup[] = plan.data?.groups ?? [];
+    const known = new Set(counted.map((group) => group.key));
+    return [...counted, ...(quickPeople.data?.groups ?? []).filter((group) => !known.has(group.key))];
+  }, [plan.data, quickPeople.data]);
   const groupKeys = useMemo(() => (picked ? Array.from(picked) : undefined), [picked]);
 
   const scope: JevScope = useMemo(() => ({
@@ -103,7 +111,8 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
     buyer_date_from: periods.buyer_date_from, buyer_date_to: periods.buyer_date_to,
     listing_date_from: periods.listing_date_from, listing_date_to: periods.listing_date_to,
     ...(groupKeys ? { group_keys: groupKeys } : {}),
-  }), [customPrompt, model, keyId, technical, directions, statuses, limit, limitOk, periods, groupKeys]);
+    ...(ignoreReviewed ? { ignore_reviewed: true } : {}),
+  }), [customPrompt, model, keyId, technical, directions, statuses, limit, limitOk, periods, groupKeys, ignoreReviewed]);
   const workspaceFetch = useWorkspaceFetch();
   const fingerprint = JSON.stringify(scope);
   const [progress, setProgress] = useState(0);
@@ -144,7 +153,7 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
 
   const shown = estimate?.scope === fingerprint ? estimate : null;
   const data = shown?.data;
-  const grouping = plan.data?.group_by ?? data?.group_by ?? company?.listing_group_by ?? 'sender';
+  const grouping = plan.data?.group_by ?? quickPeople.data?.group_by ?? data?.group_by ?? company?.listing_group_by ?? 'sender';
   const byPhone = grouping !== 'sender';
   const unit: [string, string] = byPhone ? ['sales contact', 'sales contacts'] : ['sender', 'senders'];
   const noPeople = !!groupKeys && groupKeys.length === 0;
@@ -205,11 +214,13 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
           </TextField>}
         </div>
 
-        <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} loading={plan.loading} error={plan.error} onRetry={plan.reload} unit={unit} picked={picked} onPick={setPicked} />
+        <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} counted={!!plan.data && !plan.loading} loading={plan.loading} error={plan.error} onRetry={plan.reload} unit={unit} picked={picked} onPick={setPicked} />
+
+        <IgnoreMemory checked={ignoreReviewed} onChange={setIgnoreReviewed} />
 
         {noPeople && <Notice status="warning">Select at least one {unit[0]}, or select all.</Notice>}
         {estimating && <Progress label="Counting the pairs…" progress={progress} />}
-        {shown && !estimating && <EstimateBox estimate={data} error={shown.error} onRetry={() => void estimateCost()} unit={unit} />}
+        {shown && !estimating && <EstimateBox estimate={data} error={shown.error} onRetry={() => void estimateCost()} unit={unit} ignoreReviewed={ignoreReviewed} />}
         {starting && <Progress label={progress >= 95 ? 'Starting the review…' : 'Finding the pairs to review…'} progress={progress} />}
 
         <ErrorNotice message={startError} title="The review did not start" />
@@ -225,9 +236,32 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   );
 }
 
-function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, picked, onPick }: {
-  open: boolean; onOpen: (open: boolean) => void; groups: ExportPlan['groups']; loading: boolean; error: string; onRetry: () => void; unit: [string, string];
-  picked: Set<string> | null; onPick: (next: Set<string> | null) => void;
+/** "Ignore Memory Matching": pairs that earlier reviews already checked are normally skipped. Ticked, they are reviewed
+ *  again in a new run (for example after a prompt change), so their AI-approved pairs can be exported again. */
+function IgnoreMemory({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className={cn('grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-1 rounded-2xl border p-4 text-sm',
+      checked ? 'border-accent/40 bg-accent-soft/35' : 'border-border bg-surface hover:bg-surface-secondary/70')}>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)}
+        className="row-span-2 mt-0.5 size-5 shrink-0 cursor-pointer accent-[var(--accent)]" />
+      <span className="flex items-center gap-2 font-semibold text-foreground"><History className="size-4 text-muted" aria-hidden="true" />Ignore Memory Matching</span>
+      <span className="text-muted">
+        {checked
+          ? 'Pairs that earlier reviews already checked are reviewed again, so you can export them again. Answers with the same model and prompt are reused at no cost; pairs checked with an older prompt are read again.'
+          : 'Off: pairs that earlier reviews already checked are skipped. Tick to review them again and export again.'}
+      </span>
+    </label>
+  );
+}
+
+/** A person of "Only some sales contacts": a watchlist number at once, its pair counts once the plan has them. */
+type PickerGroup = { key: string; title: string; phone?: string; hot?: number; warm?: number; custom?: number };
+/** GET /ai/review-people: the Sales watchlist (Sales grouping), or null groups for the other groupings. */
+type ReviewPeople = { group_by: string; groups: PickerGroup[] | null };
+
+function PeoplePicker({ open, onOpen, groups, counted, loading, error, onRetry, unit, picked, onPick }: {
+  open: boolean; onOpen: (open: boolean) => void; groups: PickerGroup[]; counted: boolean; loading: boolean; error: string; onRetry: () => void;
+  unit: [string, string]; picked: Set<string> | null; onPick: (next: Set<string> | null) => void;
 }) {
   const [search, setSearch] = useState('');
   const [shown, setShown] = useState(ROWS);
@@ -235,28 +269,33 @@ function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, pic
   const filtered = useMemo(() => (query ? groups.filter((group) => `${group.title} ${group.key} ${group.phone ?? ''}`.toLowerCase().includes(query)) : groups), [groups, query]);
   const isOn = (key: string) => !picked || picked.has(key);
   const count = picked ? groups.filter((group) => picked.has(group.key)).length : groups.length;
+  const pairs = (group: PickerGroup) => (group.hot ?? 0) + (group.warm ?? 0) + (group.custom ?? 0);
 
   function toggle(key: string) {
     const next = new Set(picked ?? groups.map((group) => group.key));
     if (next.has(key)) next.delete(key); else next.add(key);
-    onPick(next.size === groups.length ? null : next);
+    onPick(groups.every((group) => next.has(group.key)) ? null : next);
   }
 
   return (
     <Collapsible open={open} onOpenChange={onOpen} title={`Only some ${unit[1]} (optional)`} icon={<UsersRound />}
-      description={!open && !picked ? `All ${unit[1]}` : loading && !groups.length ? `Loading ${unit[1]}…` : picked ? `${number(count)} of ${countLabel(groups.length, unit[0], unit[1])} selected` : `All ${countLabel(groups.length, unit[0], unit[1])}`}>
+      description={!open && !picked ? `All ${unit[1]}` : !groups.length && loading ? `Loading ${unit[1]}…` : picked ? `${number(count)} of ${countLabel(groups.length, unit[0], unit[1])} selected` : `All ${countLabel(groups.length, unit[0], unit[1])}`}>
       <div className="space-y-3">
-        <ErrorNotice message={error} onRetry={onRetry} />
+        <ErrorNotice message={error} onRetry={onRetry} title={`The ${unit[1]} could not be loaded`} />
+        {!groups.length && loading && <LoadingIndicator message={`Loading ${unit[1]}… With many messages this can take about a minute.`} />}
         {!loading && !groups.length && !error && <p className="text-sm text-muted">No {unit[1]} have pairs with these filters.</p>}
         {groups.length > 0 && (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-caption text-muted">The same people list as “Export both directions”.</p>
-              <div className="flex gap-1">
-                <Button size="sm" variant="tertiary" isDisabled={!picked} onPress={() => onPick(null)}>Select all</Button>
-                <Button size="sm" variant="tertiary" isDisabled={count === 0} onPress={() => onPick(new Set())}>Clear</Button>
+              <p className="text-sm font-semibold text-foreground tabular-nums">{picked ? `${number(count)} of ${number(groups.length)} selected` : `All ${number(groups.length)} selected`}</p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="secondary" isDisabled={!picked} onPress={() => onPick(null)}>Select all</Button>
+                <Button size="sm" variant="secondary" isDisabled={count === 0} onPress={() => onPick(new Set())}>Unselect all</Button>
               </div>
             </div>
+            {loading
+              ? <LoadingIndicator message="Counting the pairs of each one… You can already tick and untick." />
+              : <p className="text-caption text-muted">The same people list as “Export both directions”.</p>}
             {groups.length > 6 && (
               <SearchField value={search} onChange={(value) => { setSearch(value); setShown(ROWS); }} aria-label={`Search ${unit[1]}`}>
                 <Label className="sr-only">Search {unit[1]}</Label>
@@ -272,6 +311,7 @@ function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, pic
                     <span className="mt-1 flex flex-wrap items-center gap-1.5">
                       {(['hot', 'warm', 'custom'] as const).map((status) => ((group[status] ?? 0) > 0
                         ? <StatusBadge key={status} status={status} count={group[status] ?? 0} size="sm" explain={false} showIcon={false} /> : null))}
+                      {counted && pairs(group) === 0 && <span className="text-caption text-muted">No pairs with these filters</span>}
                     </span>
                   </label>
                 </li>
@@ -317,12 +357,12 @@ function Progress({ label, progress }: { label: string; progress: number }) {
 }
 
 /** The super admin's cost estimate for the form as it is. */
-function EstimateBox({ estimate, error, onRetry, unit }: { estimate?: JevEstimate; error: string; onRetry: () => void; unit: [string, string] }) {
+function EstimateBox({ estimate, error, onRetry, unit, ignoreReviewed }: { estimate?: JevEstimate; error: string; onRetry: () => void; unit: [string, string]; ignoreReviewed: boolean }) {
   const { usd } = useUsdPricing();
   if (error) return <ErrorNotice message={error} onRetry={onRetry} title="The estimate could not be made" />;
   if (!estimate) return null;
   if (!estimate.pairs) {
-    return <EmptyState compact title="No pairs to review" description={`Widen the posting dates, choose more statuses or more ${unit[1]}.`} />;
+    return <EmptyState compact title="No pairs to review" description={`Widen the posting dates, choose more statuses or more ${unit[1]}.${ignoreReviewed ? '' : ' Pairs that earlier reviews already checked are skipped: tick “Ignore Memory Matching” to review them again.'}`} />;
   }
   return (
     <section aria-label="Estimate" className="space-y-3 rounded-2xl bg-surface-secondary p-4">

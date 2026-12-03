@@ -308,7 +308,7 @@ function Body({ direction, filters, initialScope, onLock, onClose }: {
                   </div>
                   <div className="flex gap-1">
                     <Button size="sm" variant="tertiary" isDisabled={allFilteredOn} onPress={selectFiltered}>{query ? 'Select shown' : 'Select all'}</Button>
-                    <Button size="sm" variant="tertiary" isDisabled={noneFilteredOn} onPress={clearFiltered}>{query ? 'Clear shown' : 'Clear'}</Button>
+                    <Button size="sm" variant="tertiary" isDisabled={noneFilteredOn} onPress={clearFiltered}>{query ? 'Unselect shown' : 'Unselect all'}</Button>
                   </div>
                 </div>
                 {groups.length > 6 && (
