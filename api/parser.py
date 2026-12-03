@@ -1928,7 +1928,23 @@ _SELLER_HEAD = re.compile(
 _STRONG_REQUEST = re.compile(
     r"\b(?:buyer|renter|investor)\s+(?:request|need|cari|butuh)\b|\b(?:request|req)\s+(?:renter|investor)\b"
     r"|\brenter\s+req(?:uest)?\b|\bkebutuhan\s+(?:buyer|renter)\b|\b(?:dicari|cari)\s+(?:beli|sewa)\b"
-    r"|\bwt[bsr]\b|\bklien\s+cari\b|\bjapri\s+spek\b|\bhot\s+(?:buyer|renter)\b")
+    r"|\bwt[bsr]\b|\bklien\s+cari\b|\bjapri\s+spek\b|\bhot\s+(?:buyer|renter)\b"
+    r"|\bhot\s+request\b|\bklien\s+(?:saya\s+)?(?:mencari|cari)\b"
+    r"|\b(?:saya|kami)\s+(?:mencari|cari)\s+(?:rumah|apartemen|tanah|ruko|gudang|kantor)\b"
+    r"|\bdicari\s+(?:rumah|apartemen|tanah|ruko|gudang)\b")
+# A request phrase that opens the text ("DICARI rumah ...", "Butuh rumah ...", "Mau cari rumah ..."); checked on the first
+# line only, so a seller's marketing hook ("Cari rumah nyaman untuk keluarga?") never counts.
+_START_REQUEST = re.compile(
+    r"^\W*(?:(?:hot|urgent)\s+)?(?:dicari|dibutuhkan|mencari|cari|butuh)\b|^\W*(?:mau|ingin)\s+(?:cari|beli|sewa)\b")
+
+
+def _strong_request(text: str, signal: str) -> bool:
+    if _STRONG_REQUEST.search(signal):
+        return True
+    first_line = text.strip().split("\n", 1)[0]
+    return "?" not in first_line and bool(_START_REQUEST.search(re.sub(r"\s+", " ", first_line.lower())[:40]))
+
+
 _PRICE_EVIDENCE = re.compile(r"\b(?:harga|hrg|price|rp)\b|💰")
 _SPEC_EVIDENCE = re.compile(r"\b(?:lt|lb|luas|luas tanah|l tanah|shm|hgb)\s*\d*\b|\b(?:lt|lb)\d+")
 
@@ -1965,14 +1981,15 @@ def _classification(text: str) -> tuple[str, float]:
                    or (re.search(r'\bada (?:yg|yang) pegang unit\b', signal) and 'klien minat' in signal))
     if buyer_brief and not re.search(r'\b(?:dijual|disewakan|for sale|for rent)\b', signal):
         return "buyer_request", 0.9
-    if request_hits and property_hits and seller_first_enabled() and not _STRONG_REQUEST.search(signal):
+    if (request_hits and property_hits and seller_first_enabled() and "budget" not in signal
+            and not _strong_request(text, signal)):
         head = signal.lstrip()
         if _SELLER_HEAD.search(head):
             return "property_listing", 0.9
         # Marketing hook inside a stock listing: seller marker up front, price and spec evidence, no budget.
         if (re.search(r"\b(?:dijual|di jual|disewakan|di sewakan|for sale|for rent)\b", head[:150])
                 and _PRICE_EVIDENCE.search(signal) and _SPEC_EVIDENCE.search(signal)
-                and "budget" not in signal and not _SECTION_HEADING.search(text.lower())):
+                and not _SECTION_HEADING.search(text.lower())):
             return "property_listing", 0.85
     sales_pitch = listing_hits or re.search(r"\b(?:ready|siap huni|bonus|furnished|pilihan yang tepat)\b", signal) or re.search(r"cari[^\n?]{0,100}\?", lower)
     concrete_stock = re.search(r"\bharga\b", signal) and re.search(r"\b(?:lt|luas tanah|lb)\b", signal)
@@ -3777,7 +3794,9 @@ def _part_kind(text, whole, siblings):
     else the whole bubble's kind, else its siblings' kind, else a weak request cue."""
     text = normalized(_URL.sub(" ", text))
     flagged = seller_first_enabled()
-    if flagged and _SELLER_HEAD.search(re.sub(r"[^a-z0-9]+", " ", text).lstrip()) and not _STRONG_REQUEST.search(text):
+    signal = re.sub(r"[^a-z0-9]+", " ", text)
+    if (flagged and _SELLER_HEAD.search(signal.lstrip()) and "budget" not in signal
+            and not _strong_request(text, signal)):
         return "property_listing"  # "*JUAL RUMAH ... (Butuh Cepat Laku)*" is the seller's own part
     if _REQUEST_CUE.search(text):
         return "buyer_request"
@@ -3785,8 +3804,7 @@ def _part_kind(text, whole, siblings):
         return whole
     if siblings:
         return max(_DOCUMENT_KINDS, key=siblings.count)
-    weak = re.compile(r"\b(?:cari|budget)\b") if flagged else _WEAK_REQUEST_CUE  # "butuh" is also seller copy
-    return "buyer_request" if weak.search(text) else "property_listing"
+    return "buyer_request" if _WEAK_REQUEST_CUE.search(text) else "property_listing"
 
 
 def parse_bubble(text: str, author: str | None = None, glossary=None) -> list[ParsedDocument]:

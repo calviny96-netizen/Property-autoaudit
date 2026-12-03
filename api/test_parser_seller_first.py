@@ -24,6 +24,17 @@ BUYERS = (
     'Hot buyer rumah Surabaya barat LT 250 up budget 4-5M',
     'Mau beli rumah dijual di Darmo, LT 150, budget Rp 2M',
     'WTB rumah Citraland LT 150-200 budget 2.5M, cari sewa juga boleh',
+    'DICARI RUMAH DIJUAL di Darmo Baru LT 200 LB 200 SHM Rp 4M',
+    'Dicari rumah dijual Pakuwon, harga Rp 3M, LT 150',
+    'Dicari apartemen disewakan Gubeng harga Rp 50jt/th LT 40',
+    'Dicari rumah disewakan Wiyung LT 100 harga Rp 40jt',
+    'Hot request: rumah dijual HGB LT 90 Rp 900jt',
+    'Jual cepat? Klien saya mencari rumah Kemang budget 5M, LT min 200 m2. Ada yang punya?',
+    'DIJUAL atau disewakan rumah daerah BSD? Saya cari rumah 3KT budget 2M, hubungi saya',
+    'Jual rumah lama saya, lalu mau cari rumah baru di Kelapa Gading, budget 4M',
+)
+LISTINGS_WITH_REQUEST_WORDS = (
+    '*DISEWAKAN RUKO GUBENG* LT 60 LB 120 harga Rp 90jt/th. Dicari penyewa serius, hubungi 0812xxxx6666',
 )
 
 
@@ -40,6 +51,16 @@ class SellerFirst(unittest.TestCase):
         for text in BUYERS:
             with self.subTest(text=text[:40]):
                 self.assertEqual(self.kinds(text)[0], 'buyer_request')
+
+    def test_listings_with_request_words(self):
+        for text in LISTINGS_WITH_REQUEST_WORDS:
+            self.assertEqual(self.kinds(text)[0], 'property_listing')
+
+    def test_part_kind_requests(self):
+        from parser import _part_kind
+        self.assertEqual(_part_kind('Butuh rumah Kemang LT 200 harga 5M', None, []), 'buyer_request')
+        self.assertEqual(_part_kind('*JUAL RUMAH GAYUNG* (Butuh Cepat Laku) LT312 harga 3,5M', None, []), 'property_listing')
+        self.assertEqual(_part_kind('Jual cepat? Klien mencari rumah Kemang LT 200', None, []), 'buyer_request')
 
     def test_seller_with_strong_request_phrase_is_buyer(self):
         text = 'Dijual? Bukan. Buyer request rumah Pakuwon LT 200, budget 3M, japri spek'
