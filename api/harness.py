@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 WORKSPACE_TABLES = ('ai_reviews', 'ai_review_runs', 'ai_keys', 'match_deliveries', 'export_jobs', 'integration_keys', 'match_events', 'stock_log', 'tracked_sales', 'group_matches', 'document_group_members', 'document_groups',
-                    'workspace_cache_state', 'matches', 'documents', 'entity_aliases', 'entities', 'entity_counters', 'raw_messages', 'imports',
+                    'workspace_cache_state', 'matching_hits', 'matching_state', 'matches', 'documents', 'entity_aliases', 'entities', 'entity_counters', 'raw_messages', 'imports',
                     'maintenance_jobs', 'glossary', 'location_indexes', 'match_settings', 'app_preferences', 'audit_events', 'activity_log')
 
 
