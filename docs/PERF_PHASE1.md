@@ -215,6 +215,10 @@ Urutan rollout tambahan, setelah langkah 1 di bagian 5:
 **Rollback:** strict flag dan custom prompt per sales cukup dikosongkan di Edit preference. Prompt `review-v6` dan
 perbaikan parser di-rollback dengan revert commit-nya.
 
+Keputusan user (3 Des): batas ukuran untuk buyer tanpa max hanya berlaku di AI Review. Engine Matching (Hot/Warm)
+tidak diubah: "minimal X" tanpa max tetap terbuka ke atas. Setelah reindex, 43 request Konig seperti "Luas minimum
+300m" (dulu salah dibaca tepat 300) jadi lebih longgar di halaman Matching, dan AI Review yang menyaringnya.
+
 Konflik yang diperkirakan saat merge: `api/schema.sql` (tabel matching baru vs kolom baru di `tracked_sales`) dan
 mungkin `api/workspace_cache.py`.
 
