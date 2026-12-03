@@ -237,7 +237,9 @@ def create_external_batch(payload: ExternalBatchRequest):
         batches = sales_batches(conn, [{'hints': {'knowledge': candidate['knowledge']}, 'candidate': candidate}
                                        for candidate in candidates])
         for candidate in candidates:  # the batch's ``sales`` names the number; the pair texts and knowledge never do
-            (candidate['knowledge'].get('tolerances') or {}).pop('phone', None)
+            tolerances = candidate['knowledge'].get('tolerances') or {}
+            tolerances.pop('phone', None)
+            tolerances.pop('review_instructions', None)  # up to 4000 characters, already in the batch's sales.custom_prompt and rules
         group = uuid4() if len(batches) > 1 or batches[0][0] else None
         first = None
         for index, (sales, part) in enumerate(batches):

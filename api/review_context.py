@@ -68,15 +68,18 @@ def strict_preferences(row):
     return values
 
 
-def sales_preferences(conn, company):
+def sales_preferences(conn, company, strict=True):
     """{phone: {field: value}} for the watchlist numbers with at least one AI Review preference: tolerances in % and the
-    strict mode (unset tolerances, switches that are off and empty instructions left out)."""
+    strict mode (unset tolerances, switches that are off and empty instructions left out). ``strict=False`` (the
+    review-v5 rollback) reads the tolerances only, so a number that has just a strict mode or a custom prompt is no
+    preference at all, as before review-v6."""
     rows = conn.execute('SELECT phone, ' + ', '.join((*PREFERENCE_FIELDS, *STRICT_FIELDS, INSTRUCTIONS_FIELD))
                         + ' FROM xm.tracked_sales WHERE company_id=%s', (company,)).fetchall()
     out = {}
     for row in rows:
         values = {field: float(row[field]) for field in PREFERENCE_FIELDS if row.get(field) is not None}
-        values.update(strict_preferences(row))
+        if strict:
+            values.update(strict_preferences(row))
         if values:
             out[row['phone']] = values
     return out
@@ -122,7 +125,7 @@ class Knowledge:
         self.radius = location_radius(settings)
         self.company_tolerances = company_tolerances(settings)
         self.hot_floor = hot_price_floor(settings)
-        self.preferences = sales_preferences(conn, company)
+        self.preferences = sales_preferences(conn, company, strict=prompt_choice() != 'review-v5')
         self.glossary = {}
         for entry in glossary_entries(conn):
             term = key(entry['term'] or '')

@@ -10,7 +10,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from auth import current_user
 from db import connect
@@ -317,6 +317,12 @@ class TrackedPreferences(BaseModel):
     strict_size: bool = False
     review_instructions: str | None = Field(default=None, max_length=MAX_INSTRUCTIONS)
 
+    @field_validator('review_instructions', mode='before')
+    @classmethod
+    def _strip_instructions(cls, value):
+        """The limit counts the text without leading and trailing blanks, as the UI does."""
+        return value.strip() if isinstance(value, str) else value
+
 
 class TrackedPreferenceEdit(BaseModel):
     phone: str = Field(min_length=1, max_length=40)
@@ -330,7 +336,11 @@ def save_preferences(payload: TrackedPreferenceEdit):
     phone = normalize_phone(payload.phone)
     values = payload.preferences.model_dump()
     values[INSTRUCTIONS_FIELD] = (values[INSTRUCTIONS_FIELD] or '').strip() or None  # blank = no instructions
-    fields = (*PREFERENCE_FIELDS, *STRICT_FIELDS, INSTRUCTIONS_FIELD)
+    # The tolerances are always written (null = company setting). The strict mode and the instructions only when the body
+    # sends them, so a client or an old browser tab that knows only the tolerances does not switch them off. An empty body
+    # ({}) is the reset to the company's settings and clears all of it, as it always did.
+    sent = payload.preferences.model_fields_set or {*STRICT_FIELDS, INSTRUCTIONS_FIELD}
+    fields = (*PREFERENCE_FIELDS, *(field for field in (*STRICT_FIELDS, INSTRUCTIONS_FIELD) if field in sent))
     company_id = workspace_id()
     with connect() as conn:
         _lock_watchlist(conn)

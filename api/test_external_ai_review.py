@@ -127,6 +127,8 @@ class ExternalAiReviewTests(V4Case):
         for candidate in sari['candidates']:
             self.assertIn('Strict size: yes', candidate['knowledge_text'])
             self.assertNotIn('phone', candidate['knowledge']['tolerances'])
+            self.assertNotIn('review_instructions', candidate['knowledge']['tolerances'])  # once in the batch's sales, not 200 times
+            self.assertNotIn('LT harus persis', json.dumps(candidate))
             self.assertNotIn(SALES_A, json.dumps(candidate))
         for candidate in split['candidates']:
             self.assertNotIn('Strict size', candidate['knowledge_text'])

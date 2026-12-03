@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import ai_review
 from location_index import LocationIndex, parse_table
-from review_context import Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, strict_preferences, tolerance_values
+from review_context import (Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
+                            tolerance_values)
 from test_location_index import table
 
 FIXTURE = table([[1, 'Aang Home', 'aang', 'Jember Raya', 'Royal City (1.1); Pajajaran Cluster (3.9)'],
@@ -274,6 +275,29 @@ class PromptRollbackTests(unittest.TestCase):
             # Same cache key as review-v5 had for these tolerances.
             self.assertEqual(set(tolerance_values(facts)), {'price_up_pct', 'land_down_pct', 'land_up_pct', 'building_down_pct', 'building_up_pct', 'hot_floor_pct'})
             self.assertEqual(ai_review.sales_batches(MagicMock(), [item]), [(None, [item])])  # no split per sales
+
+    def test_review_v5_ignores_a_sales_that_has_only_strict_mode(self):
+        # Exact rollback: a number with only a strict mode or a custom prompt is no preference in review-v5, so the
+        # listing's sales tolerances (or the company's) apply as they did before review-v6.
+        rows = [{'phone': '083', 'strict_size': True, 'review_instructions': 'x', 'price_up_pct': None, 'land_down_pct': None,
+                 'land_up_pct': None, 'building_down_pct': None, 'building_up_pct': None, 'strict_location': False},
+                {'phone': '082', 'strict_size': False, 'review_instructions': None, 'price_up_pct': None, 'land_down_pct': None,
+                 'land_up_pct': 5, 'building_down_pct': None, 'building_up_pct': None, 'strict_location': True}]
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = rows
+        self.assertEqual(sales_preferences(conn, 'c'), {'083': {'strict_size': True, 'review_instructions': 'x'},
+                                                         '082': {'land_up_pct': 5.0, 'strict_location': True}})
+        legacy = sales_preferences(conn, 'c', strict=False)
+        self.assertEqual(legacy, {'082': {'land_up_pct': 5.0}})
+        tolerance = knowledge(preferences=legacy).tolerance_for(['083'], ['082'])
+        self.assertEqual((tolerance['land_up_pct'], tolerance['source'], tolerance['phone']), (5.0, 'listing_sales', '082'))
+
+    def test_review_v5_token_estimate_uses_the_shorter_prompt(self):
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            legacy = ai_review.system_tokens()
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
+            self.assertEqual(ai_review.system_tokens(), ai_review.SYSTEM_TOKENS)
+        self.assertLess(legacy, ai_review.SYSTEM_TOKENS)
 
 
 if __name__ == '__main__':

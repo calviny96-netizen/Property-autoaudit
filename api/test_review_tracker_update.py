@@ -160,7 +160,8 @@ class SalesPreferenceHTTPTests(V4Case):
                                                                      'review_instructions': 'Hanya Sidoarjo, LT persis'}})
         self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'review_instructions': 'x' * 4001}}, status=422)
         self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'review_instructions': 'x' * 4000}})
-        blank = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'strict_size': True, 'review_instructions': '   '}})
+        blank = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {
+            'strict_location': False, 'strict_size': True, 'review_instructions': '   '}})
         self.assertEqual((blank['tracked'][0]['preferences']['strict_location'], blank['tracked'][0]['preferences']['review_instructions']), (False, None))
         with workspace_scope(self.company['company_id']), connect() as conn:
             self.assertEqual(Knowledge(conn).preferences, {SALES_B: {'strict_size': True}})
@@ -169,6 +170,32 @@ class SalesPreferenceHTTPTests(V4Case):
                                                                 'strict_size': False, 'review_instructions': None})
         with workspace_scope(self.company['company_id']), connect() as conn:
             self.assertEqual(Knowledge(conn).preferences, {})
+
+    def test_a_client_that_sends_only_tolerances_keeps_the_strict_mode(self):
+        # An old browser tab or an API client that knows no strict fields must not switch them off.
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_location': True, 'strict_size': True, 'review_instructions': 'Hanya Sidoarjo', 'land_up_pct': 5}})
+        saved = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'land_up_pct': 7}})
+        prefs = saved['tracked'][0]['preferences']
+        self.assertEqual((prefs['land_up_pct'], prefs['strict_location'], prefs['strict_size'], prefs['review_instructions']),
+                         (7.0, True, True, 'Hanya Sidoarjo'))
+        # An empty body resets everything, as before.
+        reset = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {}})['tracked'][0]['preferences']
+        self.assertEqual((reset['strict_location'], reset['strict_size'], reset['review_instructions'], reset['land_up_pct']), (False, False, None, None))
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_location': True, 'strict_size': True, 'review_instructions': 'Hanya Sidoarjo'}})
+        # Sending them (also false / null) still changes them.
+        off = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {
+            'strict_location': False, 'review_instructions': None}})['tracked'][0]['preferences']
+        self.assertEqual((off['strict_location'], off['strict_size'], off['review_instructions']), (False, True, None))
+
+    def test_instructions_limit_counts_the_text_without_surrounding_blanks(self):
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A]})
+        text = 'x' * 3990
+        saved = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'review_instructions': text + ' ' * 30}})
+        self.assertEqual(saved['tracked'][0]['preferences']['review_instructions'], text)
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': {'review_instructions': 'x' * 4001}}, status=422)
 
 
 class CreditHTTPTests(JevCase):

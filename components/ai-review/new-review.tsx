@@ -101,8 +101,12 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const quickPeople = useData((signal) => api.get<ReviewPeople>('/ai/review-people', signal), [], peopleOpen);
   const groups: PickerGroup[] = useMemo(() => {
     const counted: PickerGroup[] = plan.data?.groups ?? [];
-    const known = new Set(counted.map((group) => group.key));
-    return [...counted, ...(quickPeople.data?.groups ?? []).filter((group) => !known.has(group.key))];
+    const quick: PickerGroup[] = quickPeople.data?.groups ?? [];
+    if (!quick.length) return counted;
+    // The watchlist order stays as it is when the plan arrives; the plan only adds the pair counts (and people the watchlist does not list).
+    const byKey = new Map(counted.map((group) => [group.key, group]));
+    const known = new Set(quick.map((group) => group.key));
+    return [...quick.map((group) => ({ ...group, ...byKey.get(group.key) })), ...counted.filter((group) => !known.has(group.key))];
   }, [plan.data, quickPeople.data]);
   const groupKeys = useMemo(() => (picked ? Array.from(picked) : undefined), [picked]);
 
@@ -214,7 +218,7 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
           </TextField>}
         </div>
 
-        <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} counted={!!plan.data && !plan.loading} loading={plan.loading} error={plan.error} onRetry={plan.reload} unit={unit} picked={picked} onPick={setPicked} />
+        <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} counted={!!plan.data && !plan.loading} loading={plan.loading} error={plan.error || (plan.data ? '' : quickPeople.error)} onRetry={() => { plan.reload(); quickPeople.reload(); }} unit={unit} picked={picked} onPick={setPicked} />
 
         <IgnoreMemory checked={ignoreReviewed} onChange={setIgnoreReviewed} />
 
@@ -247,7 +251,7 @@ function IgnoreMemory({ checked, onChange }: { checked: boolean; onChange: (chec
       <span className="flex items-center gap-2 font-semibold text-foreground"><History className="size-4 text-muted" aria-hidden="true" />Ignore Memory Matching</span>
       <span className="text-muted">
         {checked
-          ? 'Pairs that earlier reviews already checked are reviewed again, so you can export them again. Answers with the same model and prompt are reused at no cost; pairs checked with an older prompt are read again.'
+          ? 'Pairs that earlier reviews already checked are reviewed again, so you can export them again. Answers with the same model, prompt and sales preference are reused with no AI cost; the review itself still counts as 1 credit for a company account. Changes to the glossary, places or distances are not read again for a reused answer. A limit on the pairs can fill up with already checked pairs.'
           : 'Off: pairs that earlier reviews already checked are skipped. Tick to review them again and export again.'}
       </span>
     </label>

@@ -398,6 +398,10 @@ class RunTests(JevCase):
         # Opening either part lists both; the run list shows both.
         self.assertEqual([b['id'] for b in self.call(self.boss, f"/ai/review-runs/{batches[1]['id']}")['batches']], [b['id'] for b in batches])
         self.assertEqual({r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']}, {b['id'] for b in batches})
+        # The parts of one start never share a created_at, so the run list and the worker keep their order (Company setting first).
+        self.assertLess(batches[0]['created_at'], batches[1]['created_at'])
+        self.assertEqual([r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']], [b['id'] for b in reversed(batches)])
+        self.assertEqual([ai_review.export_name(b) for b in batches], ['Saran-AI-Disetujui-Company-setting', 'Saran-AI-Disetujui-Sales-Sari'])
         self.work()
         chats = [chat['payload']['messages'] for chat in self.fake.chats()]
         sari = [messages for messages in chats if 'LT 105' in messages[1]['content']]
@@ -427,6 +431,7 @@ class RunTests(JevCase):
         run = self.start(directions='buyer')
         self.assertNotIn('batches', run)
         self.assertFalse({'batch_group', 'batch_label', 'sales_batch'} & set(run['payload']))
+        self.assertEqual(ai_review.export_name(run), 'Saran-AI-Disetujui')
         self.assertEqual(run['payload']['credits_charged'], 1)
 
     def test_alias_model_is_sent_unchanged_and_needs_a_key(self):

@@ -487,7 +487,12 @@ def approx_tokens(text):
     return max(1, round(len(text) / 3.6))
 
 
-SYSTEM_TOKENS = approx_tokens(SYSTEM_PROMPT)
+SYSTEM_TOKENS = approx_tokens(SYSTEM_PROMPT)  # review-v6; use system_tokens() for the prompt in use
+
+
+def system_tokens():
+    """Tokens of the standard system prompt in use (review-v6, or the shorter review-v5 after the rollback switch)."""
+    return approx_tokens(system_prompt())
 
 
 # ---------------------------------------------------------------- decision models
@@ -1009,7 +1014,8 @@ def plan_steps(conn, scope):
     if decision:  # no text output: input tokens only
         tokens_in, tokens_out = sum(decision_tokens(item) for item in calls), 0
     else:
-        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')) + sales_prompt(item['hints'].get('knowledge')))
+        base_tokens = system_tokens()
+        tokens_in = sum(base_tokens + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')) + sales_prompt(item['hints'].get('knowledge')))
                         + approx_tokens(user_message(item)) for item in calls)
         tokens_out = OUTPUT_TOKENS_GUESS * len(calls)
     info = model_info(scope.model, conn)
@@ -1204,8 +1210,8 @@ def create_steps(conn, scope, request):
                            'batch_label': batch_label(sales), 'sales_batch': sales}
             run_estimate = split_estimate(estimate, part)
             part = [{**item, 'position': position} for position, item in enumerate(part)]
-        conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id)
-          VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s)''',
+        conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id,created_at)
+          VALUES(%s,current_setting('xm.workspace_id'),%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp())''',
           (run_id, current_user(request)['id'], key_id, scope.model, estimate['prompt_version'], estimate['group_by'], json.dumps(run_payload),
            json.dumps(run_estimate, default=str), scope.request_id if index == 0 else None))
         with conn.cursor() as cursor:
@@ -1482,6 +1488,13 @@ def approved_pairs(conn, run):
     return selected
 
 
+def export_name(run):
+    """The export file name: a run that is one part of a split start carries its sales ("Saran-AI-Disetujui-Sales-Sari"), so
+    the downloads of the parts can be told apart."""
+    label = re.sub(r'[^A-Za-z0-9]+', '-', str((run.get('payload') or {}).get('batch_label') or '')).strip('-')[:40]
+    return 'Saran-AI-Disetujui' + (f'-{label}' if label else '')
+
+
 @router.get('/review-runs/{run_id}/export')
 def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'grouped'):
     from export_all import people_file, selection_people
@@ -1493,7 +1506,7 @@ def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'g
             raise HTTPException(404, 'AI Review has not recommended any pair in this run yet.')
         group_by = company['listing_group_by'] or 'sender'
         people = selection_people(conn, selected, group_by)
-    return people_file(people, group_by, company['company_name'], output, 'Saran-AI-Disetujui')
+    return people_file(people, group_by, company['company_name'], output, export_name(run))
 
 
 # ---------------------------------------------------------------- worker
