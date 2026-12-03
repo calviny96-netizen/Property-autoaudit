@@ -144,6 +144,10 @@ Reprocess, perubahan setting dan job maintenance tetap selalu hitung penuh.
 - `XM_WORKER_LANES=2` menjalankan 2 jalur (thread) di satu proses. Thread AI Review dan pembersihan file hanya
   jalan sekali.
 - Default `1` = persis seperti sekarang. Tidak perlu perubahan PM2 di server.
+- Job milik worker yang mati dikembalikan ke antrian saat worker start lagi, atau berkala lewat
+  `XM_REQUEUE_SWEEP_SECONDS` (default 0 dengan 1 lane, 300 dengan beberapa lane).
+- Lease dijaga heartbeat `SELECT 1` tiap `XM_LEASE_HEARTBEAT_SECONDS` (default 30). `idle_session_timeout` di
+  Postgres production tidak boleh di bawah 30 detik.
 
 ### Langkah 5: hitung penuh terjadwal
 
@@ -213,3 +217,25 @@ perbaikan parser di-rollback dengan revert commit-nya.
 
 Konflik yang diperkirakan saat merge: `api/schema.sql` (tabel matching baru vs kolom baru di `tracked_sales`) dan
 mungkin `api/workspace_cache.py`.
+
+## 9. Hasil gelombang 1 (3 Des 2026)
+
+Langkah 1, 2 dan 4 sudah dibuat, di-review adversarial, diperbaiki, dan digabung ke `perf/phase1`. Semua flag
+default mati. Lease per perusahaan dan heartbeat-nya selalu aktif, karena requeue yang memeriksa lease hanya benar
+kalau setiap klaim mengambil lease. Dengan 1 worker tidak ada perbedaan yang terlihat.
+
+Hitung penuh, legacy vs `XM_MATCHING_FAST=1`, di laptop (data produksi, transaksi di-rollback):
+
+| Perusahaan | Legacy | Fast | Selisih baris | RAM puncak fast |
+|---|---|---|---|---|
+| RayWhite (4.588 pasangan) | 110,7 dtk | 62,2 dtk | 0 | 242 MB |
+| Demo (2.405 pasangan) | 199,4 dtk | 76,5 dtk | 0 | 532 MB |
+| Konig (82.884 pasangan) | 2.434 dtk (replika) | 1.021 dtk | 0 vs replika | 900-943 MB (dulu ±4,2 GB) |
+
+Mesin sedang dipakai agent lain, jadi waktunya berisik. Konig masih ±17 menit, belum di bawah target 15 menit: tahap
+match terikat CPU di `assess_pair`, dan tahap penutup (`refresh_workspace_cache`, `log_matches`, ±128 dtk) belum
+berubah. Tahap penutup ini juga akan menjadi batas bawah waktu run inkremental Konig (muat ±80-95 dtk + penutup
+±128 dtk), kecuali tahap itu ikut dibuat inkremental nanti.
+
+Indeks payload `transaction_type` (langkah 2d, `XM_QDRANT_PURPOSE_INDEX=1`) belum pernah dijalankan ke Qdrant asli
+dan belum diukur.
