@@ -219,13 +219,14 @@ class EquivalenceTests(ScenarioCase):
         self.assertEqual(self.committed_state(), before)
 
     def test_replay_steps_can_be_chosen(self):
+        before = os.environ.get('XM_MATCHING_FAST')  # the suite may itself run with the flag on
         result = eq.replay(self.company_id, since=self.scenario.since.isoformat(), candidate='fast', qdrant='stub',
                            runs=('candidate', 'full'))
         self.assertEqual([run['name'] for run in result['runs']], ['candidate', 'full'])
         self.assertEqual(result['runs'][0]['env'], {'XM_MATCHING_FAST': '1'})
         self.assertNotIn('baseline_vs_full', result['comparisons'])
         self.assertTrue(result['equal'])
-        self.assertNotIn('XM_MATCHING_FAST', os.environ)
+        self.assertEqual(os.environ.get('XM_MATCHING_FAST'), before)  # the candidate's flag was put back
 
     def test_default_since_after_the_last_refresh_replays_nothing_and_says_so(self):
         quiet = scenario_kit.build(self, second_batch=False)
