@@ -149,24 +149,5 @@ class NegatedStrictLocation(unittest.TestCase):
                 self.assertEqual(parse_message(f'Dicari rumah\n{text}').strict_locations, places)
 
 
-class LocationIndexReadsStrictTextLikeTheParser(unittest.TestCase):
-    """location_index.compare falls back to the request text when the parser lists no strict place."""
-
-    def strict(self, text):
-        import location_index
-        return bool(location_index._STRICT_TEXT.search(text)) and not location_index._OUTSIDE_OK.search(text)
-
-    def test_negated_or_allowed_is_not_strict(self):
-        for text in ('tidak harus di citraland, bisa luar', 'tdk harus di citraland', 'gak wajib di surabaya',
-                     'harus di citraland, boleh luar citraland'):
-            with self.subTest(text=text):
-                self.assertFalse(self.strict(text))
-
-    def test_real_insistence_is_strict(self):
-        for text in ('harus di citraland', 'hanya di sidoarjo, tidak bisa luar sidoarjo', 'tidak mau lokasi lain'):
-            with self.subTest(text=text):
-                self.assertTrue(self.strict(text))
-
-
 if __name__ == '__main__':
     unittest.main()

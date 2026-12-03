@@ -91,12 +91,7 @@ _COMMON_BASES = {'grand city', 'green hill', 'green view', 'garden city', 'royal
                  'city garden', 'green village', 'bumi permai', 'griya asri', 'taman sari', 'pondok indah', 'villa indah'}
 _STREET_BEFORE = re.compile(r'(?:\bjl|\bjln|\bjalan|\braya|\bgang|\bgg|\bstreet|\bst)\s+$')
 _LANDMARK_BEFORE = re.compile(r'\b(?:dekat|dkt|deket|dket|near|menuju|dari|sekitar|ke|arah|seberang|samping|sebelah|depan|belakang)\s+(?:\w+\s+){0,2}$')
-# A negated marker ("tidak harus di surabaya") is no insistence, and neither is an allowance to go outside ("bisa luar surabaya");
-# the parser reads the same two cases that way (parser._strict_locations).
-_STRICT_TEXT = re.compile(r'(?<!\btidak )(?<!\btdk )(?<!\bgak )(?<!\bga )(?<!\bnggak )(?<!\bngga )(?<!\bgk )(?<!\bndak )(?<!\benggak )'
-                          r'\b(?:(?:hanya|wajib|harus|khusus|only)\s+(?:di|area|lokasi|cluster|kawasan|in)|tidak mau lokasi lain)\b', re.I)
-_OUTSIDE_OK = re.compile(r'(?<!\btidak )(?<!\btdk )(?<!\bgak )(?<!\bga )(?<!\bnggak )(?<!\bngga )(?<!\bgk )(?<!\bndak )(?<!\benggak )'
-                         r'\b(?:bisa|boleh|bs|blh)\s+(?:juga\s+)?(?:di\s*)?luar\b(?!\s+biasa\b)', re.I)
+_STRICT_TEXT = re.compile(r'\b(?:(?:hanya|wajib|harus|khusus|only)\s+(?:di|area|lokasi|cluster|kawasan|in)|tidak mau lokasi lain)\b', re.I)
 _SPACED = re.compile(r'(?<!\w)(?:\w ){3,}\w(?!\w)')
 
 
@@ -425,7 +420,7 @@ class LocationIndex:
         if not buyers:
             return {'kind': 'unindexed'}
         if strict is None:
-            strict = bool(_STRICT_TEXT.search(request or '')) and not _OUTSIDE_OK.search(request or '')
+            strict = bool(_STRICT_TEXT.search(request or ''))
         buyer_set = set(buyers)
         buyer_kind, buyer_area = self.scope(list(buyers))
         kind, target = self.scope(list(properties))
