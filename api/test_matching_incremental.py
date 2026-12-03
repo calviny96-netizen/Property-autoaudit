@@ -909,6 +909,26 @@ class TieTests(unittest.TestCase):
             self.assertTrue(self.adjuster(0.3, 0.3).check(request, recorded)[2])       # slot 50 and 51 are equal
             self.assertFalse(self.adjuster(0.3, 0.2).check(request, recorded)[2])      # the better one fits, the other is far below
 
+    def test_a_tie_between_points_of_one_listing_group_decides_nothing(self):
+        """A repost of the old hit at slot 50 ties with it; Qdrant keeps either, and both are the same canonical listing."""
+        request = {'normalized_text': 'rumah surabaya', 'transaction_type': 'sale', 'categories': ['house']}
+        recorded = [('house', [(f'old{i}', 0.9 - i * 0.01) for i in range(50)])]
+        point = incremental.NewPoint('repost', frozenset(['house']), 'sale', [self.LAST, 0.0])
+        cases = (({'old49': 'L49', 'repost': 'L49'}, False),            # the same listing group: no tie
+                 ({'old49': 'L49', 'repost': 'other'}, True),           # another listing would lose or win the slot
+                 ({'old49': 'L49'}, True),                              # the new point is no listing of the universe
+                 ({'repost': 'L49'}, True),                             # the old hit is not either
+                 ({}, True))
+        for canonical, tie in cases:
+            with self.subTest(canonical=canonical), patch.object(incremental, 'embed', lambda text: [1.0, 0.0]):
+                hits, changed, got = incremental.HitsAdjuster([point], canonical).check(request, recorded)
+                self.assertEqual(got, tie)
+                self.assertEqual(len(hits[0][1]), 50)
+        with patch.object(incremental, 'embed', lambda text: [1.0, 0.0]):     # three at the cut: two of one group and a third
+            points = [point, incremental.NewPoint('repost2', frozenset(['house']), 'sale', [self.LAST, 0.0])]
+            self.assertFalse(incremental.HitsAdjuster(points, {'old49': 'L', 'repost': 'L', 'repost2': 'L'}).check(request, recorded)[2])
+            self.assertTrue(incremental.HitsAdjuster(points, {'old49': 'L', 'repost': 'L', 'repost2': 'M'}).check(request, recorded)[2])
+
     def test_a_short_list_has_no_cut(self):
         recorded = [('house', [('old', 0.5)])]
         request = {'normalized_text': 'rumah surabaya', 'transaction_type': 'sale', 'categories': ['house']}
@@ -921,7 +941,7 @@ class TieTests(unittest.TestCase):
                     {'id': 'b2', 'normalized_text': 'x', 'transaction_type': 'sale'}]
         tied = incremental.Recorded(hits=[('house', [(f'old{i}', 0.9 - i * 0.01) for i in range(50)])])
         safe = incremental.Recorded(hits=[('house', [(f'old{i}', 0.99 - i * 0.001) for i in range(50)])])    # the cut is far above the point
-        prep = SimpleNamespace(requests=requests, listings=[], ctx=None, index=None, location_index=None)
+        prep = SimpleNamespace(requests=requests, listings=[], ctx=SimpleNamespace(canonical_by_id={}), index=None, location_index=None)
         asked = []
 
         def live(rows):

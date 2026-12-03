@@ -309,8 +309,10 @@ class HitsAdjuster:
     tie at the cut: Qdrant breaks it arbitrarily and the cosine computed here is not Qdrant's float32, so the adjuster does not
     guess. ``check`` says so (``tie``) and the caller recomputes that buyer with live Qdrant."""
 
-    def __init__(self, points):
+    def __init__(self, points, canonical_by_id=None):
         self.points = points
+        # {point id: canonical listing id} of the universe: ties between points of one listing group do not matter (below)
+        self.canonical_by_id = canonical_by_id
         self.by_category = {}
         for point in points:
             for category in point.categories:
@@ -341,12 +343,25 @@ class HitsAdjuster:
                 extra.append((point.id, score))
             if extra:
                 merged = sorted([*pairs, *extra], key=lambda hit: -hit[1])   # stable: ties keep the recorded first
-                if len(merged) > HITS_LIMIT and merged[HITS_LIMIT - 1][1] - merged[HITS_LIMIT][1] <= TIE_EPSILON:
+                if len(merged) > HITS_LIMIT and merged[HITS_LIMIT - 1][1] - merged[HITS_LIMIT][1] <= TIE_EPSILON \
+                        and not self._same_listing(merged):
                     tie = True
                 pairs = merged[:HITS_LIMIT]
                 changed = True
             adjusted.append((category, pairs))
         return adjusted, changed, tie
+
+    def _same_listing(self, merged) -> bool:
+        """True when every hit of the tie at the cut (the hits scoring within ``TIE_EPSILON`` of slots 50 and 51) is a point of
+        one and the same listing group: whichever of them Qdrant keeps, ``match_request`` reads the same listing with the same
+        score (it maps hits to canonical ids), so the tie decides nothing. A repost of an old listing is such a tie. A point
+        that is no listing of the universe (a document in review, say) is its own group: it takes a slot another listing may
+        lose."""
+        if self.canonical_by_id is None:
+            return False
+        high, low = merged[HITS_LIMIT - 1][1] + TIE_EPSILON, merged[HITS_LIMIT][1] - TIE_EPSILON
+        groups = {self.canonical_by_id.get(hit_id) for hit_id, score in merged if low <= score <= high}
+        return len(groups) == 1 and None not in groups
 
     def adjust(self, request, recorded):
         """(hits, changed) of ``check``."""
@@ -405,7 +420,7 @@ def plan_adjustments(prep: Prepared, state_hits: dict, new_points, dirty_buyers)
     plan = Plan()
     if not new_points:
         return plan
-    adjuster = HitsAdjuster(new_points)
+    adjuster = HitsAdjuster(new_points, prep.ctx.canonical_by_id)
     for row in prep.requests:
         buyer = str(row['id'])
         if buyer in dirty_buyers:

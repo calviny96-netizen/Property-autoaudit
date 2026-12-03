@@ -27,11 +27,13 @@ mendapat salinan baru.
   (`matcher.py:164-252`).
 - Pasangan hanya disimpan kalau buyer **atau** listing-nya "monitored", yaitu milik sales di watchlist atau
   mengandung keyword perusahaan (`matcher.py:223`).
-- Semua perusahaan sekarang memakai mode sales, atau mode company dengan keyword. Di mode ini kandidat buyer B
-  adalah: semua listing dengan kategori yang sama kalau B monitored, atau hanya listing monitored dengan kategori
+- Perusahaan di production sekarang memakai mode sales, atau mode company dengan keyword. Di mode ini kandidat
+  buyer B adalah: semua listing dengan kategori yang sama kalau B monitored, atau hanya listing monitored dengan kategori
   yang sama kalau B tidak monitored (`matcher.py:194-197`).
 - Jalur lain (lokasi, cluster terdekat, Qdrant) hanya menambah subset dari himpunan itu. Pengecualiannya buyer
-  tanpa kategori, yang kandidatnya hanya dari hasil Qdrant.
+  tanpa kategori, yang kandidatnya hanya dari hasil Qdrant. **Perusahaan baru memakai mode company tanpa keyword
+  ("unfiltered default")**: di sana kandidat buyer tanpa lokasi yang cocok HANYA hasil Qdrant top-50, jadi sebuah
+  pasangan bisa ada atau tidak ada tergantung hit itu.
 - Qdrant hanya menentukan skor `semantic`: `cosine × 100` kalau listing masuk top-50 buyer, selain itu 50
   (`matcher.py:231`). Hanya 238 dari 82.518 pasangan Konig (0,3%) yang skornya berasal dari Qdrant.
 - Kesimpulan: pasangan yang perlu dihitung ulang hanya pasangan yang melibatkan grup buyer atau grup listing yang
@@ -44,9 +46,10 @@ mendapat salinan baru.
   dan `status`. `id`, `created_at` dan `updated_at` tidak ikut, karena sekarang pun baru di setiap run.
 - Qdrant mode biasa (HNSW) memberi hasil identik pada koleksi yang tidak berubah (dua run penuh: 0 selisih). Hasil
   baru bisa berubah setelah titik baru masuk ke koleksi. Ini sudah terjadi hari ini antar dua run penuh.
-- Target: hasil inkremental = hasil hitung penuh pada state database dan Qdrant yang sama. Satu pengecualian
-  terdokumentasi: titik baru yang menggeser hit lama keluar dari top-50 buyer lama. Efeknya hanya pada skor
-  semantic sebagian kecil dari 0,3% baris, dan bersih lagi di hitung penuh berikutnya.
+- Target: hasil inkremental = hasil hitung penuh pada state database dan Qdrant yang sama. Titik baru yang
+  menggeser hit lama keluar dari top-50 buyer lama TIDAK lagi pengecualian: pasangan bersih yang skor Qdrant-nya
+  berubah dihitung ulang satu per satu (R3 di bawah). Yang tersisa hanya ketidakpastian Qdrant itu sendiri (HNSW
+  lawan cosine tepat), lihat bagian "Penyimpangan yang terdokumentasi".
 - Satu ketidakpastian lama yang ikut dibawa: kalau satu listing muncul di 2 kategori hasil Qdrant, skor semantic
   yang dipakai adalah hit terakhir. Urutan kategorinya mengikuti urutan `set` Python. Replay memakai urutan yang
   tercatat, jadi tetap sama.
@@ -125,7 +128,13 @@ Alur satu upload (`source='import'`):
    - **R2.** Buyer bersih × listing kotor: kode per-buyer yang sama, tapi indeks listing hanya berisi listing kotor.
      Hasil Qdrant diganti hit yang tercatat (dipetakan ke canonical sekarang, urutan sama). Salinan baru dari grup
      kotor dihitung cosine-nya secara lokal dan disisipkan ke daftar top-50 yang tercatat.
-   - **R3.** Buyer bersih × listing bersih: baris lama dipertahankan.
+   - **R3.** Titik baru yang masuk top-50 buyer bersih mendorong hit terakhir keluar. Hitung penuh lalu memberi
+     pasangan yang terdorong itu skor tanpa hit (semantic 50 default, atau tidak ada pasangan sama sekali kalau
+     Qdrant satu-satunya jalur kandidatnya). Maka setiap pasangan bersih yang skor Qdrant-nya beda antara hit
+     tercatat dan hit yang sudah disesuaikan dihitung ulang sendirian (buyer × indeks berisi listing itu saja, hit
+     yang disesuaikan, tanpa panggilan Qdrant), dan baris lamanya diganti hasilnya (baris, atau tidak ada).
+     Satu `assess_pair` per pasangan, bukan per buyer.
+   - **Sisanya.** Buyer bersih × listing bersih: baris lama dipertahankan.
 5. Mode `on`: hapus baris lama milik grup kotor, insert baris baru. Mode `shadow`: hitung penuh tetap jadi hasil
    resmi seperti sekarang. Hasil inkremental dihitung di memori lalu dibandingkan, dan ringkasan selisihnya dicatat
    di `audit_events` (`incremental_shadow`) dan log.
@@ -166,7 +175,9 @@ sejak hitung penuh terakhir sudah ada run inkremental. Selisih kecil dari Qdrant
 2. Nyalakan `XM_MATCHING_FAST=1` setelah alat uji membuktikan hasilnya identik di data lokal.
 3. Nyalakan `XM_INCREMENTAL_MATCHING=shadow` beberapa hari. Setiap upload tetap memakai hitung penuh, sambil mencatat
    selisih inkremental. Cek `audit_events` `incremental_shadow`.
-4. Kalau selisihnya nol atau hanya jenis yang terdokumentasi, ganti ke `on`.
+4. Kalau selisihnya nol atau hanya selisih skor semantic kecil dari Qdrant aproksimasi, ganti ke `on`. Berhenti
+   dan selidiki kalau `only_in_full` atau `only_in_incremental` tidak nol, atau ada `semantic_and_status` (status
+   berubah): itu bukan noise Qdrant.
 5. `XM_WORKER_LANES=2` kapan saja setelah langkah 1.
 
 **Rollback:** matikan flag lalu restart worker. Tabel baru boleh dibiarkan, karena tidak dibaca saat flag mati.
@@ -177,7 +188,7 @@ sejak hitung penuh terakhir sudah ada run inkremental. Selisih kecil dari Qdrant
 |---|---|
 | Inkremental melewatkan perubahan yang tidak lewat upload | Fingerprint + cek jumlah dokumen + Reprocess selalu penuh + hitung penuh malam |
 | DDL tabel baru terlewat saat deploy (tabel terkunci) | Kode cek tabel ada; kalau belum, pakai hitung penuh |
-| Selisih skor semantic dari Qdrant | Shadow mode mengukurnya di production; hitung penuh malam membersihkannya |
+| Selisih skor semantic dari Qdrant aproksimasi | Shadow mode mengukurnya di production; hitung penuh malam dan `full_too_old` (48 jam) membersihkannya |
 | Dua lane saling ganggu CPU | Default 1 lane; lane kedua hanya mengambil perusahaan lain |
 | History "new match" salah | `log_matches` tetap membaca seluruh `group_matches`, sama seperti sekarang |
 
@@ -226,6 +237,7 @@ Kode: `api/matching_incremental.py` (baru), pengait kecil di `api/matcher.py` da
 |---|---|---|---|
 | `XM_INCREMENTAL_MATCHING` | `off`, `shadow`, `on` | `off` | Dibaca setiap panggilan. Nilai lain dianggap `off`. |
 | `XM_INCREMENTAL_MAX_DIRTY` | 0..1 | `0.20` | Batas bagian buyer atau listing yang kotor (diambil yang terbesar). |
+| `XM_INCREMENTAL_MAX_AGE_HOURS` | jam, `0` = tanpa batas | `48` | Umur maksimum hitung penuh terakhir; lebih tua → import berikutnya hitung penuh. |
 
 `off` memakai badan fungsi lama persis (legacy, atau fast kalau `XM_MATCHING_FAST=1`), SQL dan baris yang sama, dan
 tidak menulis apa pun ke tabel baru. `shadow` dan `on` membuat hitung penuh memakai jalur fast dan mencatat state
@@ -247,10 +259,16 @@ dicatat `failed` dan dihitung live pada run berikutnya.
    Approve satu dan reject satu dengan jumlah sama tertangkap.
 5. Digest baris `group_matches` beda dari yang tercatat (`matches_changed`): ada run lain atau edit yang menulis
    ulang baris.
-6. Tidak ada hit tercatat (`no_hits`), atau grup kotor > 20% (`dirty_over_limit`).
-7. Error di fase hitung sebelum tulis pertama (`incremental_error: ...`): savepoint dibatalkan, hitung penuh jalan.
+6. Hitung penuh terakhir lebih tua dari `XM_INCREMENTAL_MAX_AGE_HOURS` (default 48, 0 = tanpa batas)
+   (`full_too_old`). Batas umur ini tidak bergantung pada langkah malam berjalan atau tidak.
+7. Tidak ada hit tercatat (`no_hits`), atau grup kotor > 20% (`dirty_over_limit`). Buyer bersih yang di-tie oleh
+   titik baru (dihitung live seperti buyer kotor) ikut dihitung sebagai buyer kotor untuk batas ini.
+8. Error sebelum tulis pertama (`incremental_error: ...`): membaca hit tercatat, merencanakan, atau menghitung.
+   Semuanya ada di dalam savepoint, jadi error (baris hit rusak, bug, error database) berarti hitung penuh,
+   bukan import yang gagal.
 
-Watermark adalah `max(created_at)` seluruh dokumen perusahaan pada awal run, bukan `now()`. Digest dan watermark
+Watermark adalah `max(created_at)` dokumen yang ikut universe run itu (aktif, dalam analysis window, listing hanya
+`review_status='auto'`), bukan `now()` dan bukan seluruh dokumen perusahaan. Digest dan watermark
 diambil SEBELUM universe dibaca (transaksi READ COMMITTED dan edit dokumen tidak mengambil lock perusahaan). Edit
 yang commit selama run (misalnya approve review item) jadi membuat digest run berikutnya beda
 (`membership_changed`, hitung penuh), bukan dianggap sudah ikut dihitung. Dokumen yang dibuat setelah watermark
@@ -258,17 +276,25 @@ tetap kotor di run berikutnya.
 
 ### Penyimpangan yang terdokumentasi
 
-Titik baru yang menggeser hit lama dari top-50 seorang buyer bersih membuat pasangan bersih lama itu menyimpan skor
-semantic lamanya sampai hitung penuh berikutnya (hitung penuh memberi 50 default). Efeknya bukan hanya
-`semantic_score`: `score` total dan `group_matches` ikut bergeser, dan di dekat batas 55/60/79 status atau
-keberadaan baris secara prinsip bisa ikut berubah (di tes tidak ada baris yang muncul atau hilang). Menghitung ulang
-setiap buyer yang tergeser secara live akan membuat sebagian besar buyer perusahaan besar kotor (satu titik baru
-masuk top-50 sekitar 50 / jumlah listing di kategori itu dari buyer), jadi bukan itu jalannya. Penangkalnya: `shadow`
-mengukur selisihnya dan hitung penuh malam menghapusnya.
+Penyimpangan lama (hit yang tergeser dari top-50 membuat baris bersih lama tertinggal, bahkan baris ekstra di mode
+company tanpa keyword) sudah ditutup oleh R3 di atas; tes `DisplacementTests` memeriksa mode company tanpa keyword,
+company dengan keyword, sales dan dua run inkremental berturut-turut: 0 selisih terhadap hitung penuh pada Qdrant tiruan
+yang tepat.
+
+Yang tidak bisa dihapus: titik baru disisipkan ke top-50 tercatat dengan cosine tepat, sedangkan Qdrant asli (HNSW)
+bisa tidak mengembalikan titik yang secara tepat masuk, atau mengembalikan satu yang secara tepat tidak masuk.
+Selisihnya sama jenisnya dengan selisih antar dua run penuh. Dua konsekuensi:
+
+- Replay terhadap Qdrant asli hanya memberi batas atas noise ini (Qdrant replay sudah memegang dokumen yang
+  disembunyikan, jadi hit tercatat berasal dari pencarian aproksimasi). Ketepatan dinilai dengan `--qdrant stub`.
+- `shadow` di data production mengukur laju sebenarnya, dan hitung penuh malam (serta `full_too_old`) menghapusnya.
 
 Seri di batas top-50: titik baru yang skornya dalam 1e-6 dari hit ke-50 (atau dari hit yang akan terdorong keluar)
 tidak ditebak (Qdrant memecah seri sembarang dan skor lokal float64 beda dari float32 Qdrant). Buyer itu ikut R1 dan
-dihitung dengan Qdrant live (`tie_buyers` di audit).
+dihitung dengan Qdrant live (`tie_buyers` di audit). Seri antara titik-titik dari grup listing yang sama
+(misalnya repost teks identik dari listing lama) tidak dihitung seri: Qdrant memilih yang mana pun, `match_request`
+membaca listing canonical dan skor yang sama. Tanpa pengecualian ini, di data lokal 25-30% buyer RayWhite dan Demo
+jadi buyer seri dan hitung inkremental jatuh ke penuh (`dirty_over_limit`).
 
 ### Langkah 5: mekanisme hitung penuh malam
 
