@@ -2,29 +2,38 @@
 
 Flow: ``POST /ai/review-runs/estimate`` (how many pairs, tokens and cost) -> ``POST /ai/review-runs`` (a queued run
 with one ``xm.ai_reviews`` row per pair) -> the worker's review thread calls OpenRouter for the pending rows in small
-chunks (``process_next_review``), at most ``MAX_CONCURRENCY`` requests at a time, and never blocks the maintenance and
-import loop. A pair whose two texts were already reviewed with the same model and prompt version reuses that answer.
-The run page reads progress and results, an admin may override a decision, and "Export AI-approved" renders the
-recommended pairs with the same per-person PDF layout as "Export both directions".
+chunks, and never blocks the maintenance and import loop. A start is split into batches (``start_batches``): one
+special run per Sales watchlist number with an AI Review preference (its own prompt) and up to
+``XM_AI_REVIEW_BATCHES`` company runs; the worker reviews them at the same time (``review_loop``/``pick_runs``), fair
+between companies and within ``XM_AI_REVIEW_MAX_REQUESTS`` requests at a time. A pair whose two texts were already
+reviewed with the same model and prompt version reuses that answer. The review page shows the whole start (progress,
+results, overrides); "Export AI-approved" (``export_start``) is one ZIP for the whole start once every batch finished,
+with the same per-person PDF layout as "Export both directions".
 """
 import hashlib
+import http.client
+import io
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+import zipfile
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal
-from datetime import datetime, time as clock, timedelta
+from datetime import datetime, time as clock, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import workspace_cache
@@ -32,7 +41,7 @@ from ai_keys import SecretUnavailable, key_secret, resolve_key_id
 from auth import current_user
 from company import MatchingFilterDefaults, company_row
 from db import connect
-from parser import clean_text, split_contact
+from parser import PHONE_PATTERN, clean_text, split_contact
 from periods import MatchingPeriods, WIB, shift_month
 from review_context import PREFERENCE_FIELDS, Knowledge, knowledge_text, prompt_choice, row_phones, strict_mode, tolerance_values
 from tenant import workspace_id, workspace_scope
@@ -56,7 +65,14 @@ router = APIRouter(prefix='/ai')
 # buyer named plus the "above" tolerance (owner decision 3 December 2026: "LT 1000" must never get LT 12.000).
 # XM_AI_REVIEW_PROMPT=review-v5 on the API and worker switches back to the review-v5 prompt without a deploy (restart
 # them); review-v6 is the default. See prompt_choice in review_context.
-PROMPT_VERSION = 'review-v6'
+# review-v7: point 4 also covers a district or street area named inside a city: another district of the same city fits only
+# within the company radius as COMPANY KNOWLEDGE states, else reject; the AI must not estimate distances itself (a local
+# paid test recommended Jemur Andayani / Siwalankerto for "area sekitar Jl. Kartini" as "relatif dekat"). review-v6 never
+# reached production; v7 keeps all of it.
+# review-v8: buyer texts that are listings, no nearness claims without a company distance (bordering kecamatan is
+# not a distance), main-road and landmark wording, strict "wajib" sizes and uses, with examples from production.
+# review-v9: apartment unit types are hard (studio is not a 2BR; "2 BR jadi 1" needs at least a 2BR).
+PROMPT_VERSION = 'review-v9'
 LEGACY_PROMPT_VERSION = 'review-v5'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
@@ -91,8 +107,18 @@ MODEL_ID = re.compile(r'~?[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}')
 REQUEST_TIMEOUT = 60
 RETRIES = 3
 RETRY_BASE_SECONDS = float(os.getenv('XM_JEV_RETRY_SECONDS', '1'))
-MAX_CONCURRENCY = 4
+MAX_CONCURRENCY = 4  # requests at a time inside one chunk of one run
 CHUNK = 8
+# Parallel batches (3 December 2026): one start is planned as up to XM_AI_REVIEW_BATCHES company batches (default 4,
+# 1–5) plus one special batch per Sales watchlist number with an AI Review preference; the worker reviews the batches of
+# a start at the same time. XM_AI_REVIEW_BATCHES=1 brings back one run per group, reviewed one run after another.
+DEFAULT_BATCHES = 4
+MAX_BATCHES = 5
+# At most this many OpenRouter requests at a time over all runs of the worker (every company).
+MAX_REQUESTS = max(1, int(os.getenv('XM_AI_REVIEW_MAX_REQUESTS', '16') or 16))
+REQUEST_SLOTS = threading.BoundedSemaphore(MAX_REQUESTS)
+# Runs the worker works on at the same time (one chunk each); shared fairly between companies.
+RUN_SLOTS = max(1, int(os.getenv('XM_AI_REVIEW_RUN_SLOTS', '8') or 8))
 MAX_PAIRS = 2000
 MAX_OUTPUT_TOKENS = int(os.getenv('XM_JEV_MAX_TOKENS', '2000'))
 # Reasoning models (GLM 5.3 Flash, DeepSeek V4.1 Flash) think before they answer. Unbounded, the thinking used all of
@@ -110,12 +136,62 @@ class TransportError(Exception):
     """No HTTP answer (timeout, DNS, connection reset)."""
 
 
+# The production server reaches OpenRouter over IPv6 only after long connect timeouts (a model check took ~40 s while
+# OpenRouter answers in under a second). Connections therefore try IPv4 addresses first, each with a short connect
+# timeout, then IPv6. XM_OPENROUTER_IPV4_FIRST=0 restores the plain urllib connection.
+CONNECT_TIMEOUT = float(os.getenv('XM_OPENROUTER_CONNECT_TIMEOUT', '5') or 5)
+
+
+def ipv4_first(infos):
+    """getaddrinfo results with IPv4 addresses before IPv6, each family in its original order."""
+    return sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+
+
+def connect_ipv4_first(host, port, timeout, connect_timeout=None):
+    """A connected TCP socket: every address in ipv4_first order, each with a short connect timeout."""
+    connect_timeout = min(timeout, connect_timeout or CONNECT_TIMEOUT) if timeout else (connect_timeout or CONNECT_TIMEOUT)
+    error = None
+    for family, kind, proto, _, address in ipv4_first(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(connect_timeout)
+            sock.connect(address)
+            sock.settimeout(timeout)
+            return sock
+        except OSError as exc:
+            error = exc
+            sock.close()
+    raise error or OSError(f'no address for {host}')
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        if self._tunnel_host:  # through a proxy: keep the standard behaviour
+            return super().connect()
+        sock = connect_ipv4_first(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _IPv4FirstHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_IPv4FirstHTTPSConnection, req, context=ssl.create_default_context())
+
+
+_IPV4_FIRST_OPENER = urllib.request.build_opener(_IPv4FirstHTTPSHandler())
+
+
+def _urlopen(request, timeout):
+    if os.getenv('XM_OPENROUTER_IPV4_FIRST', '1').strip() == '0':
+        return urllib.request.urlopen(request, timeout=timeout)
+    return _IPV4_FIRST_OPENER.open(request, timeout=timeout)
+
+
 def http_json(method, url, headers=None, payload=None, timeout=REQUEST_TIMEOUT):
     """(status, parsed JSON or {'_text': body}). Network failures raise TransportError. Tests replace this function."""
     body = None if payload is None else json.dumps(payload).encode()
     request = urllib.request.Request(url, data=body, method=method, headers={'Content-Type': 'application/json', **(headers or {})})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _urlopen(request, timeout) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
@@ -345,13 +421,13 @@ def remove_model(model_id: str, request: Request):
 # ---------------------------------------------------------------- prompt
 SYSTEM_PROMPT = """You are a senior property-matching reviewer for real-estate agents in Surabaya, Indonesia. Agents post buyer requests and property listings in WhatsApp groups, mostly in Indonesian with slang and abbreviations. A rule engine has paired one BUYER REQUEST with one PROPERTY LISTING. Decide whether this pair is worth recommending to the agent: could the listing realistically satisfy what the buyer asked for? Judge the two texts you are given, using the COMPANY KNOWLEDGE block for places, developments, distances, local terms and tolerances. The rule engine's parsed fields and explanation are hints and may be wrong; always check them against the texts.
 
-Read the whole buyer text first and list for yourself everything it asks for and everything it refuses. Do not stretch a pair to make it fit: an agent loses trust when a listing breaks what the buyer wrote. Never claim the buyer named no location, budget or size when the buyer text does name one.
+Read the whole buyer text first and list for yourself everything it asks for and everything it refuses. Do not stretch a pair to make it fit: an agent loses trust when a listing breaks what the buyer wrote. Never claim the buyer named no location, budget or size when the buyer text does name one. If the BUYER REQUEST text is itself an offer of a property (it says jual / dijual / disewakan / for sale and describes its own unit with price, LT/LB and features, for example "JUAL! Rumah minimalis modern di Baruk Utara ... harga 1,55 M"), it is not a buyer request: the decision is "reject" with the reason "Teks buyer adalah listing, bukan request".
 
 Check in this order (a clear failure on an earlier point is enough to reject):
 1. Purpose first. beli / cari / dicari / butuh / mau beli / investasi / WTB = wants to buy. sewa / kontrak / renter / for rent / lease / disewakan = rent. A buyer who wants to buy needs a listing for sale (dijual / jual / for sale); a renter needs a listing for rent. A listing for "jual / sewa" fits both. A daily or short-stay rental (harian, per malam, villa harian, homestay) is a different product from a yearly lease (per tahun, min 1-2 tahun): one does not fit the other.
 2. Unit type and use. rumah (house), apartemen / apartment / apt with unit types studio, 1BR, 2BR, 3BR (the unit type must match when the buyer names one), ruko / rukan (shophouse), gudang (warehouse), tanah / kavling / lahan (land), kantor / office, gedung (building), pabrik (factory), kost, villa. A house is not a ruko; land is not a house. When the buyer states a use (kantor, kantor brand, gudang, cafe, kos, usaha, untuk dibangun lagi / hitung tanah), the listing must be able to serve that use: a house inside a housing estate (perumahan, cluster, komplek) does not serve an office or business that wants a main road or a commercial location; a well-kept luxury house does not serve a buyer who wants land or a rundown house to rebuild; a small house does not serve a buyer who wants a large plot for trucks or a warehouse.
 3. Exclusions. Words like "ga mau / gak mau / tidak mau / tdk mau / bukan / no / non / jangan / hindari / anti / ❌ / kecuali / selain" mark something the buyer refuses: an area, a housing estate (komplek / komplek hunian / perumahan / cluster), tusuk sate, hook, gang, a floor, Surat Ijo, flooding, and so on. A listing that shows the refused thing is a reject, not an issue. The listing shows it when its own words say so, including its name and address: a listing named or addressed "Perumahan …", "Komplek …", "Wisma … Indah", "Taman … Indah", "Pondok … Indah", "Griya …", "… Regency", "… Residence", "Cluster …", or described as "dalam cluster", "one gate" or "dalam perumahan" is inside a housing estate. Example: buyer "ruko … ga mau daerah dalam komplek hunian", listing "Dijual ruko Wisma Kedung Asem Indah, Rungkut" = reject. Silence (the listing says nothing about it) stays an issue.
-4. Area, at the level the buyer named it: a city or regency (Surabaya, Sidoarjo, Gresik, Malang, Kota Batu, Tangerang …), a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A listing in another city or regency than the one the buyer named is a reject, never a "Need buyer approval" alternative. When the buyer names no area at all, any area fits: the area is not a failure. A cluster inside the named region or development fits. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. COMPANY KNOWLEDGE comes from the company's own location table: trust its places, developments and distances over your own guesses. A nearby alternative (another cluster within the company radius, as COMPANY KNOWLEDGE states) fits when the buyer does not insist on the location and did not exclude it: judge the other points normally, give the distance in the reasons, and add the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". When the buyer names a region and then areas inside it ("Sby Timur: Klampis, Manyar, dll", "Surabaya Barat Darmo Permai, Wiyung"), those areas are preferences: a listing elsewhere in the same region fits, with the issue "Need buyer approval: lokasi <listing area> di luar area yang disebut buyer", unless the buyer insists on the location or excluded it. When the buyer asked only for a specific cluster or development (no region), another cluster that COMPANY KNOWLEDGE does not call nearby does not fit; when the buyer insists on the location, no other cluster fits. When the listing names only a wider area that contains the buyer's street or cluster (listing "Rungkut", buyer "Rungkut Asri Timur"; listing "Pakuwon City", buyer a Pakuwon City cluster), recommend and add an issue to confirm the address. When the listing text itself names the buyer's area ("Suri Mulia, Margomulyo"), the listing is in that area. Obvious misspellings of one place or tower are the same name (Orcad = Orchard, Graha Famili = Graha Family, Darmahusada = Dharmahusada). Being only near a landmark ("dekat X") is not being in X.
+4. Area, at the level the buyer named it: a city or regency (Surabaya, Sidoarjo, Gresik, Malang, Kota Batu, Tangerang …), a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A listing in another city or regency than the one the buyer named is a reject, never a "Need buyer approval" alternative. When the buyer names no area at all, any area fits: the area is not a failure. A cluster inside the named region or development fits. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. COMPANY KNOWLEDGE comes from the company's own location table: trust its places, developments and distances over your own guesses. A nearby alternative (another cluster within the company radius, as COMPANY KNOWLEDGE states) fits when the buyer does not insist on the location and did not exclude it: judge the other points normally, give the distance in the reasons, and add the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". When the buyer names a region and then areas inside it ("Sby Timur: Klampis, Manyar, dll", "Surabaya Barat Darmo Permai, Wiyung"), those areas are preferences: a listing elsewhere in the same region fits, with the issue "Need buyer approval: lokasi <listing area> di luar area yang disebut buyer", unless the buyer insists on the location or excluded it. When the buyer asked only for a specific cluster or development (no region), another cluster that COMPANY KNOWLEDGE does not call nearby does not fit; when the buyer insists on the location, no other cluster fits. When the listing names only a wider area that contains the buyer's street or cluster (listing "Rungkut", buyer "Rungkut Asri Timur"; listing "Pakuwon City", buyer a Pakuwon City cluster), recommend and add an issue to confirm the address. When the listing text itself names the buyer's area ("Suri Mulia, Margomulyo"), the listing is in that area. Obvious misspellings of one place or tower are the same name (Orcad = Orchard, Graha Famili = Graha Family, Darmahusada = Dharmahusada). Being only near a landmark ("dekat X") is not being in X. When the buyer names a district, street area or neighbourhood inside a city ("sekitar Jl. Kartini", "area Darmo", "daerah Manyar", with or without "sekitar / area / daerah"), the same city alone is not enough: a listing in another district of that city fits only when COMPANY KNOWLEDGE gives a distance within the company radius (then the "Need buyer approval" issue above). When COMPANY KNOWLEDGE does not establish the distance, a listing in a clearly different district (Jemur Andayani or Siwalankerto for a buyer around Jl. Kartini) is a reject, not "Need buyer approval" and not "unsure". Never estimate distances yourself or call two areas "dekat / relatif dekat" from your own knowledge. The area tree in COMPANY KNOWLEDGE shows which areas hold a place; "neighbouring kecamatan" there means the districts border each other, which is not a distance and never makes another street, cluster or district the buyer named acceptable. Never give "dekat", "relatif dekat", "tetangga", "berbatasan" or "tidak jauh" as a reason to recommend unless COMPANY KNOWLEDGE states the distance. Example: buyer "Rumah di Jalan Cempaka / Mawar / Pregolan" (Surabaya Pusat), listing "Kertajaya Indah" (Surabaya Timur) = reject; buyer "Medokan Asri, Rungkut Asri Timur", listing "Rungkut Mapan" without a company distance = reject. A buyer who names a region and prefers a landmark ("Surabaya Timur prefer dekat Galaxy Mall") is met by a listing elsewhere in that region with the issue "Need buyer approval: jarak ke <landmark> belum diketahui"; do not claim the listing is near the landmark. "di raya X" / "Jl. Raya X" asks for a house on that main road: a listing inside a cluster or perumahan of area X gets the issue "Need buyer approval: listing di dalam cluster, bukan di jalan raya".
 5. Price and budget. "M" / "milyar" / "miliar" = billion rupiah, "jt" / "juta" = million, "rb" = thousand. "1M-an" means about 0.9 to 1.49 billion (likewise "2M-an" about 1.9 to 2.49 billion). "max / maks / under" is a ceiling. The Tolerances line in COMPANY KNOWLEDGE gives the Hot band and how far over the budget is still within reach (15 % when no tolerance is given). A price above the buyer's ceiling by no more than the price tolerance is still within reach: recommend with the issue "Harga <n>% di atas budget, perlu nego". Further above the budget than the price tolerance is a reject. Below the budget is fine; the lower end of a budget range is not a minimum. When the buyer gives no budget ("mengikuti", "menyesuaikan", "bebas", "wajar", or none), the price does not block the pair. A price per m2 (/m2, per meter) must be multiplied by the land area before comparing. For rent compare like with like: per year (/th, /thn, per tahun) versus per month (/bln, per bulan); one year = 12 months. "Nego" does not change the asking price.
    A price written without a unit, such as "DM (7,5) for price", "Harga : DM (575)", "Harga 3,5" or "Sewa 30", still has an amount: read the unit from the listing around it (sale or rent, unit type, LT and LB) and pick the reading that gives a believable Surabaya price, then compare it with the budget like any other price. For a sale, a small number (under about 100, often with a decimal) is miliar and a number in the hundreds is juta: "DM (7,5)" on land of thousands of m2 is Rp 7,5 M, "DM (5,5)" for a building is Rp 5,5 M, "DM (575)" for a house is Rp 575 jt. For a rent without "/bln", the amount is per year in juta: "DM (30)" is Rp 30 jt per year, "DM (150)" is Rp 150 jt per year, "DM (425)" is Rp 425 jt per year; a small decimal number for a large building or land of thousands of m2 is miliar per year ("DM (1,6)" for a 1.600 m2 building is Rp 1,6 M per year). State your reading in the reasons ("DM (7,5) = Rp 7,5 M"). A price over the budget by more than the price tolerance is a reject even when it was written as DM. Only "DM", "hubungi" or "nego" with no number at all is an unknown price.
 6. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2"). An approximate size ("± 1000 m", "-/+ 1 ha", "1000 an", "sekitar 500") is the size the buyer needs: far smaller (a 171 m2 house for "± 1000 m") is a reject. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
@@ -359,6 +435,7 @@ Check in this order (a clear failure on an earlier point is enough to reject):
 8. Other requirements the buyer states: apartment tower letter (Tower A is not Tower B), floor level (lantai rendah / tinggi), furnishing (kosongan / unfurnished versus furnished / full furnish / semi furnish), building condition ("hitung tanah", rumah tua, hancur = land value only; baru, gress, siap huni, minimalis = good condition), lease length (for example minimal 2 tahun), facing (hadap timur / utara / selatan / barat), bedrooms (KT), bathrooms (KM), carport, road width. Furnishing, building condition, lease length and payment period (bulanan versus tahunan, 1 year versus minimum 2 years) can usually be arranged: a difference goes in issues, not a reject, unless the buyer insists on it (wajib, harus, hanya, tidak mau) and the listing clearly says the opposite. Facing, apartment tower and a minimum bedroom count are hard requirements when the listing clearly contradicts them.
 9. One WhatsApp bubble may contain several properties or requests. Judge only the part you are given and ignore the others.
 10. Local terms. TS = tusuk sate (a plot at the end of a T-junction road), hook = corner plot, BU = butuh uang (motivated seller, below-market price), nol jalan = directly on the road, "no barat / no timur" = not facing west / east (a region is written "Sby Barat", "Surabaya Timur"). Do not guess an abbreviation that neither these rules nor COMPANY KNOWLEDGE explain (for example "VSR"): treat it as a place or name an agent should check, never as a requirement the listing breaks.
+11. Strict wording and use, with examples. "wajib", "harus" or "hanya" before a size makes it strict: "Wajib kavling luas tanah 3000-5000m2" is not met by 2.639 m2 (reject). A use the listing cannot serve is a reject: land in an industrial estate or warehouse complex (pergudangan, kawasan industri, SIRIE) does not serve "peruntukan toko"; a small house (under about 100 m2) inside a cluster or perumahan does not serve "rumah buat usaha" with truck access or open space. When you answer "unsure", the reasons must say which of purpose, unit type or area cannot be judged. Apartment unit types are hard: a studio is not a 1BR or 2BR, and a 1BR is not a 2BR; "2 BR jadi 1" means two units joined into one, so it needs at least a 2BR. Example: buyer "Puncak Dharmahusada TYPE 2 BR / 2 BR JADI 1", listing "Type studio, luas 24 m" = reject. A larger type than asked (3BR for 2BR) is an issue, not a reject.
 
 Decisions:
 - "recommend": purpose, unit type, use and area fit (a nearby alternative from COMPANY KNOWLEDGE or another area in the buyer's region counts, with its "Need buyer approval" issue), price and sizes are within reach, nothing the buyer refused is shown, and nothing the buyer insisted on is clearly contradicted. Put every check an agent must still make in issues.
@@ -376,7 +453,14 @@ Never invent facts that are not in the texts."""
 # The review-v5 text, kept for the XM_AI_REVIEW_PROMPT=review-v5 rollback (a test pins its hash).
 _V6_SIZE_CAP = """Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2")."""
 _V5_SIZE = """A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies."""
-SYSTEM_PROMPT_V5 = SYSTEM_PROMPT.replace(_V6_SIZE_CAP, _V5_SIZE).replace(
+_V8_LISTING_AS_BUYER = ' If the BUYER REQUEST text is itself an offer of a property (it says jual / dijual / disewakan / for sale and describes its own unit with price, LT/LB and features, for example "JUAL! Rumah minimalis modern di Baruk Utara ... harga 1,55 M"), it is not a buyer request: the decision is "reject" with the reason "Teks buyer adalah listing, bukan request".'
+_V8_AREA = ' The area tree in COMPANY KNOWLEDGE shows which areas hold a place; "neighbouring kecamatan" there means the districts border each other, which is not a distance and never makes another street, cluster or district the buyer named acceptable. Never give "dekat", "relatif dekat", "tetangga", "berbatasan" or "tidak jauh" as a reason to recommend unless COMPANY KNOWLEDGE states the distance. Example: buyer "Rumah di Jalan Cempaka / Mawar / Pregolan" (Surabaya Pusat), listing "Kertajaya Indah" (Surabaya Timur) = reject; buyer "Medokan Asri, Rungkut Asri Timur", listing "Rungkut Mapan" without a company distance = reject. A buyer who names a region and prefers a landmark ("Surabaya Timur prefer dekat Galaxy Mall") is met by a listing elsewhere in that region with the issue "Need buyer approval: jarak ke <landmark> belum diketahui"; do not claim the listing is near the landmark. "di raya X" / "Jl. Raya X" asks for a house on that main road: a listing inside a cluster or perumahan of area X gets the issue "Need buyer approval: listing di dalam cluster, bukan di jalan raya".'
+_V9_UNIT = ' Apartment unit types are hard: a studio is not a 1BR or 2BR, and a 1BR is not a 2BR; "2 BR jadi 1" means two units joined into one, so it needs at least a 2BR. Example: buyer "Puncak Dharmahusada TYPE 2 BR / 2 BR JADI 1", listing "Type studio, luas 24 m" = reject. A larger type than asked (3BR for 2BR) is an issue, not a reject.'
+_V8_STRICT = '\n11. Strict wording and use, with examples. "wajib", "harus" or "hanya" before a size makes it strict: "Wajib kavling luas tanah 3000-5000m2" is not met by 2.639 m2 (reject). A use the listing cannot serve is a reject: land in an industrial estate or warehouse complex (pergudangan, kawasan industri, SIRIE) does not serve "peruntukan toko"; a small house (under about 100 m2) inside a cluster or perumahan does not serve "rumah buat usaha" with truck access or open space. When you answer "unsure", the reasons must say which of purpose, unit type or area cannot be judged.'
+# review-v8 text is removed first, so the v7 and v5 derivations below see the v7 prompt.
+_V7_PROMPT = SYSTEM_PROMPT.replace(_V9_UNIT, '').replace(_V8_LISTING_AS_BUYER, '').replace(_V8_AREA, '').replace(_V8_STRICT, '')
+_V7_AREA_RULE = _V7_PROMPT[_V7_PROMPT.index(' When the buyer names a district, street area'):_V7_PROMPT.index('from your own knowledge.') + len('from your own knowledge.')]
+SYSTEM_PROMPT_V5 = _V7_PROMPT.replace(_V7_AREA_RULE, '').replace(_V6_SIZE_CAP, _V5_SIZE).replace(
     "a size below the buyer's minimum by more than the size tolerance or above the size cap,",
     "a size below the buyer's minimum by more than the size tolerance,")
 
@@ -418,13 +502,31 @@ HINT_FIELDS = ('transaction_type', 'categories', 'locations', 'strict_locations'
                'rent_price_max', 'rent_price_basis', 'facing', 'requirements')
 
 
+# Words that show a "signature" cut off by split_contact is really part of the request or listing (3 December 2026: a
+# buyer wrote "bisa hubungi sy." in the first sentence and split_contact dropped everything after it, "lokasi kota Batu"
+# and "luas -/+ 1000m" included, so the AI saw only "cari tanah" and recommended a 182 m2 plot in Citraland).
+_CONTENT_IN_TAIL = re.compile(r'\b(?:lokasi|area|daerah|luas|lt|lb|harga|budget|budged|kamar|kt|km|lantai|hadap|shm|shgb|hgb|sertifikat|'
+                              r'request|cari|dicari|butuh|dijual|disewa|jual|sewa|syarat|kriteria|m2|jt|juta|milyar|miliar|rb)\b|✅|☑|✔',
+                              re.I)
+_CONTACT_DETAILS = re.compile(r'https?://\S+|wa\.me/\S+|' + PHONE_PATTERN)
+# Signature lines that carry property words but no request or listing: agency taglines ("JUAL | BELI | SEWA | KPR")
+# and contact headings ("Info & Survey Lokasi:").
+_SIGNATURE_LINE = re.compile(r'(?im)^.*(?:jual\s*[|/,]?\s*beli|beli\s*[|/,]?\s*sewa|surve[yi]?\s+lokasi|info\s*(?:&|dan)\s*surve[yi]|'
+                             r'area\s+specialist|\bke\s+lokasi\b).*$')
+
+
 def prompt_text(row):
-    """The part's own text without the sender's signature (phones and names stay out of the prompt)."""
+    """The part's own text without the sender's signature (phones and names stay out of the prompt). When what
+    ``split_contact`` takes for the signature still holds the request or listing (property words, check marks), the
+    whole text is sent instead, without phone numbers and links."""
     count = int(row.get('segment_count') or 1)
     if count > 1 and row.get('segment_text'):
         return row['segment_text'].strip()
     text = clean_text(row.get('raw_text') or row.get('normalized_text') or '')
-    return split_contact(text)[0].strip() or text
+    own, tail = split_contact(text)
+    if tail and _CONTENT_IN_TAIL.search(_SIGNATURE_LINE.sub('', _CONTACT_DETAILS.sub('', tail))):
+        return re.sub(r'[ \t]+\n', '\n', _CONTACT_DETAILS.sub('', text)).strip()
+    return own.strip() or text
 
 
 def parsed_hints(row):
@@ -1036,9 +1138,9 @@ def plan_steps(conn, scope):
         'by_direction': {direction: sum(1 for item in items if item['direction'] == direction) for direction in ('property', 'buyer')},
         'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or '')),
     }
-    batches = sales_batches(conn, items)
-    if len(batches) > 1 or (batches and batches[0][0]):
-        estimate['sales_batches'] = [{'label': batch_label(sales), 'pairs': len(part)} for sales, part in batches]
+    batches = start_batches(conn, items)
+    if is_split(batches):
+        estimate['sales_batches'] = [{'label': batch['label'], 'kind': batch['kind'], 'pairs': len(batch['items'])} for batch in batches]
     return items, estimate, info
 
 
@@ -1096,6 +1198,62 @@ def split_estimate(estimate, part):
                 'by_direction': {direction: sum(1 for item in part if item['direction'] == direction) for direction in ('property', 'buyer')},
                 'groups': sorted(groups.values(), key=lambda group: (-group['pairs'], group['title'] or ''))})
     return out
+
+
+def batch_setting():
+    """XM_AI_REVIEW_BATCHES: how many company batches one start is split into (default 4, clamped to 1–5)."""
+    try:
+        value = int(os.getenv('XM_AI_REVIEW_BATCHES', str(DEFAULT_BATCHES)).strip())
+    except ValueError:
+        value = DEFAULT_BATCHES
+    return min(MAX_BATCHES, max(1, value))
+
+
+def parallel_batches():
+    """True when starts are split into company batches that run at the same time. Off with XM_AI_REVIEW_BATCHES=1 and
+    with the review-v5 rollback (XM_AI_REVIEW_PROMPT=review-v5 keeps one run per start, reviewed as on main)."""
+    return batch_setting() > 1 and prompt_choice() != LEGACY_PROMPT_VERSION
+
+
+def split_company(items, count):
+    """``items`` (in review order) as up to ``count`` parts of about equal size, each a contiguous stretch of the review
+    order. Pairs with the same texts (the same input hash, e.g. both directions of one pair) stay in one part, so they
+    are sent once and an override covers both directions."""
+    by_hash = {}
+    for item in items:
+        by_hash.setdefault(item['input_hash'], []).append(item)
+    count = max(1, min(count, len(by_hash)))
+    parts, before = [[] for _ in range(count)], 0
+    for group in by_hash.values():
+        parts[min(count - 1, before * count // len(items))].extend(group)
+        before += len(group)
+    return [sorted(part, key=lambda item: item['position']) for part in parts if part]
+
+
+def start_batches(conn, items):
+    """The batches of one start: [{'kind': 'company'|'sales', 'label', 'sales', 'items'}].
+
+    First the sales watchlist is read: every number with an AI Review preference (tolerances, strict mode or custom
+    prompt) gets its own special batch with its own prompt (``sales_batches``). The other pairs follow the company
+    setting and are split into ``batch_setting()`` company batches of about equal size, in review order. With one
+    batch (XM_AI_REVIEW_BATCHES=1 or review-v5) the plan is the one before parallel batches: one company run
+    ("Company setting") plus the special runs."""
+    batches = sales_batches(conn, items)
+    count = batch_setting() if parallel_batches() else 1
+    out = []
+    for sales, part in batches:
+        if sales:
+            out.append({'kind': 'sales', 'label': batch_label(sales), 'sales': sales, 'items': part})
+        elif count == 1:
+            out.append({'kind': 'company', 'label': batch_label(None), 'sales': None, 'items': part})
+        else:
+            for index, chunk in enumerate(split_company(part, count)):
+                out.append({'kind': 'company', 'label': f'Company batch {index + 1}', 'sales': None, 'items': chunk})
+    return out
+
+
+def is_split(batches):
+    return len(batches) > 1 or bool(batches and batches[0]['sales'])
 
 
 def estimate_steps(conn, scope, request):
@@ -1196,18 +1354,19 @@ def create_steps(conn, scope, request):
                'model_label': estimate['model_label'], 'kind': estimate['model_kind'],
                'system_prompt': system_prompt(), 'decision_questions': DECISION_QUESTIONS,
                'credits_charged': 1 if charged else 0}
-    # Pairs of a sales number with an AI Review preference get their own run (its own prompt and requirements); the
-    # runs of one start share one credit, charged on the first. Without sales preferences: one run, as before.
-    batches = sales_batches(conn, items)
-    split = len(batches) > 1 or bool(batches[0][0])
+    # One run per batch: the company batches (reviewed at the same time) and one special run per sales number with an
+    # AI Review preference (its own prompt and requirements). The runs of one start share one credit, charged on the
+    # first. One batch without sales preferences: one run, as before.
+    batches = start_batches(conn, items)
+    split = is_split(batches)
     run_ids = [uuid.uuid4() for _ in batches]
     columns = ('run_id', 'company_id', *ITEM_COLUMNS)
-    for index, ((sales, part), run_id) in enumerate(zip(batches, run_ids)):
-        run_payload, run_estimate = payload, estimate
+    for index, (batch, run_id) in enumerate(zip(batches, run_ids)):
+        run_payload, run_estimate, part = payload, estimate, batch['items']
         if split:
             run_payload = {**payload, 'credits_charged': payload['credits_charged'] if index == 0 else 0,
                            'batch_group': str(run_ids[0]), 'batch_index': index + 1, 'batch_count': len(batches),
-                           'batch_label': batch_label(sales), 'sales_batch': sales}
+                           'batch_label': batch['label'], 'batch_kind': batch['kind'], 'sales_batch': batch['sales']}
             run_estimate = split_estimate(estimate, part)
             part = [{**item, 'position': position} for position, item in enumerate(part)]
         conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,created_by,key_id,model,prompt_version,group_by,payload,estimate,request_id,created_at)
@@ -1229,13 +1388,71 @@ def create_steps(conn, scope, request):
 
 
 def run_with_batches(conn, run_id):
-    """The run summary; a run that was split per sales also lists every run of its start in ``batches`` (first one first)."""
+    """The run summary; a run that is one batch of a start also lists every run of its start in ``batches`` (first one
+    first) and the whole start in ``start`` (overall progress and status)."""
     summary = run_summary(conn, run_id)
     group = (summary.get('payload') or {}).get('batch_group')
     if group:
-        rows = conn.execute(RUN_SQL + " AND r.payload->>'batch_group'=%s ORDER BY (r.payload->>'batch_index')::int", (group,)).fetchall()
-        summary['batches'] = [_summary(row) for row in rows]
+        summary['batches'] = group_summaries(conn, [group])[group]
+        if start_group(summary):
+            summary['start'] = start_summary(summary['batches'])
     return summary
+
+
+def start_group(run):
+    """The batch group of a manual start split into batches, or None. Imported External AI Review batches share a
+    ``batch_group`` too but have no ``batch_index``: each import stays a review of its own."""
+    payload = run.get('payload') or {}
+    return payload.get('batch_group') if payload.get('batch_index') else None
+
+
+def group_summaries(conn, groups):
+    """{batch_group: [run summaries in batch order]}."""
+    out = {group: [] for group in groups}
+    if out:
+        for row in conn.execute(RUN_SQL + " AND r.payload->>'batch_group'=ANY(%s) ORDER BY (r.payload->>'batch_index')::int",
+                                (list(out),)).fetchall():
+            out[row['payload']['batch_group']].append(_summary(row))
+    return out
+
+
+START_COUNTS = ('total', 'done', 'failed', 'pending', 'cached', 'recommend', 'reject', 'unsure', 'overrides', 'tokens_in', 'tokens_out')
+
+
+def start_status(statuses):
+    """One status for the runs of a start: active while any batch is; completed only when every batch completed."""
+    if any(status in ('queued', 'running') for status in statuses):
+        return 'running' if any(status != 'queued' for status in statuses) else 'queued'
+    if all(status == 'completed' for status in statuses):
+        return 'completed'
+    return 'failed' if 'failed' in statuses else 'cancelled'
+
+
+def start_summary(batches):
+    """The whole start: counts and cost over all its batches, one status, and ``finished`` once no batch is active
+    (only then is the download of the whole start ready)."""
+    statuses = [batch['status'] for batch in batches]
+    out = {name: sum(batch[name] for batch in batches) for name in START_COUNTS}
+    out.update({'cost': sum(batch['cost'] for batch in batches), 'cost_estimated': any(batch['cost_estimated'] for batch in batches),
+                'status': start_status(statuses), 'finished': not any(status in ('queued', 'running') for status in statuses),
+                'error': next((batch['error'] for batch in batches if batch['status'] == 'failed' and batch['error']), None),
+                'batch_count': len(batches),
+                'credits_charged': sum((batch['payload'] or {}).get('credits_charged') or 0 for batch in batches),
+                'finished_at': max((batch['finished_at'] for batch in batches if batch['finished_at']), default=None)})
+    return out
+
+
+def start_run_ids(conn, run_id):
+    """The ids of every run of ``run_id``'s start (just ``run_id`` for a start of one run); 404 for another company."""
+    row = conn.execute("SELECT payload FROM xm.ai_review_runs WHERE id=%s AND company_id=current_setting('xm.workspace_id')",
+                       (run_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Review run not found.')
+    group = start_group(row)
+    if not group:
+        return [run_id]
+    return [item['id'] for item in conn.execute("""SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id')
+      AND payload->>'batch_group'=%s ORDER BY (payload->>'batch_index')::int""", (group,)).fetchall()]
 
 
 @router.post('/review-runs', status_code=202)
@@ -1307,11 +1524,18 @@ def run_summary(conn, run_id):
 def list_runs(limit: int = 30, offset: int = 0):
     limit = min(max(limit, 1), 100)
     with connect() as conn:
+        # One entry per start: the first run of a start split into batches stands for the whole start (``start``).
         rows = conn.execute(RUN_SQL + ''' AND r.id IN (
             SELECT id FROM xm.ai_review_runs WHERE company_id=current_setting('xm.workspace_id')
+              AND coalesce(payload->>'batch_index','1')='1'
             ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s)
             ORDER BY r.created_at DESC,r.id DESC''', (limit + 1, max(0, offset))).fetchall()
-    return {'runs': [_summary(row) for row in rows[:limit]], 'has_more': len(rows) > limit}
+        runs = [_summary(row) for row in rows[:limit]]
+        groups = group_summaries(conn, {start_group(run) for run in runs if start_group(run)})
+    for run in runs:
+        if start_group(run):
+            run['start'] = start_summary(groups[start_group(run)])
+    return {'runs': runs, 'has_more': len(rows) > limit}
 
 
 @router.get('/review-runs/{run_id}')
@@ -1323,13 +1547,55 @@ def get_run(run_id: uuid.UUID):
 @router.post('/review-runs/{run_id}/cancel')
 def cancel_run(run_id: uuid.UUID):
     with connect() as conn:
-        row = conn.execute("""UPDATE xm.ai_review_runs SET status='cancelled',finished_at=now()
-          WHERE id=%s AND company_id=current_setting('xm.workspace_id') AND status IN ('queued','running') RETURNING id""", (run_id,)).fetchone()
-        if not row and not conn.execute("SELECT 1 FROM xm.ai_review_runs WHERE id=%s AND company_id=current_setting('xm.workspace_id')",
-                                        (run_id,)).fetchone():
-            raise HTTPException(404, 'Review run not found.')
+        # Cancelling one batch cancels the whole start: it is one review.
+        conn.execute("""UPDATE xm.ai_review_runs SET status='cancelled',finished_at=now()
+          WHERE id=ANY(%s) AND company_id=current_setting('xm.workspace_id') AND status IN ('queued','running')""",
+          (start_run_ids(conn, run_id),))
         conn.commit()
-        return run_summary(conn, run_id)
+        return run_with_batches(conn, run_id)
+
+
+@router.post('/review-runs/{run_id}/retry')
+def retry_run(run_id: uuid.UUID, request: Request):
+    """Review the pairs a stopped, cancelled or finished review left unanswered (pending or failed) again, in every batch
+    of its start, without counting the pairs again. Uses the company's current default key (a key added after the stop
+    is picked up) and costs one AI Review credit, like a start (the platform admin is not charged)."""
+    user = current_user(request)
+    with connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('xm.workspace_id'), 4053))")
+        ids = start_run_ids(conn, run_id)
+        runs = conn.execute("""SELECT id,status,model,payload FROM xm.ai_review_runs
+          WHERE id=ANY(%s) AND company_id=current_setting('xm.workspace_id') FOR UPDATE""", (ids,)).fetchall()
+        if any(run['status'] in ('queued', 'running') for run in runs):
+            raise HTTPException(409, 'This review is still running.')
+        if any(run['model'] == EXTERNAL_MODEL for run in runs):
+            raise HTTPException(400, 'An External AI Review import cannot be retried here.')
+        left = conn.execute("""SELECT run_id,count(*) n FROM xm.ai_reviews WHERE run_id=ANY(%s)
+          AND company_id=current_setting('xm.workspace_id') AND status IN ('pending','failed') GROUP BY run_id""", (ids,)).fetchall()
+        if not left:
+            raise HTTPException(400, 'Every pair of this review already has an answer.')
+        charged = user['role'] != 'admin'
+        month = credit_month()
+        if charged and review_credits(conn, month)['remaining'] <= 0:
+            raise HTTPException(409, 'Your company has used this month\'s AI Review credits. They refill to '
+                                     f'{MONTHLY_CREDITS} on the 1st of next month.')
+        key_id = resolve_key_id(conn, None)
+        retry_ids = [row['run_id'] for row in left]
+        conn.execute("""UPDATE xm.ai_reviews SET status='pending',error=NULL,decision=NULL,confidence=NULL,reasons='[]',
+            evidence='{}',issues='[]',tokens_in=NULL,tokens_out=NULL,cost=NULL,cost_estimated=false,cached=false,probabilities=NULL,
+            reviewed_at=NULL WHERE run_id=ANY(%s) AND company_id=current_setting('xm.workspace_id') AND status='failed'""", (retry_ids,))
+        conn.execute("""UPDATE xm.ai_review_runs SET status='queued',error=NULL,finished_at=NULL,key_id=%s
+          WHERE id=ANY(%s) AND company_id=current_setting('xm.workspace_id')""", (key_id, retry_ids))
+        # The credit is counted on the first run of the start, next to the start's own credit.
+        conn.execute("""UPDATE xm.ai_review_runs SET payload=jsonb_set(jsonb_set(payload,'{credits_charged}',
+            to_jsonb(coalesce((payload->>'credits_charged')::int,0)+%s)),'{retries}',to_jsonb(coalesce((payload->>'retries')::int,0)+1))
+          WHERE id=%s""", (1 if charged else 0, ids[0]))
+        if charged:
+            conn.execute('''UPDATE xm.app_preferences SET ai_review_credits_used=CASE WHEN ai_review_credits_month=%s
+                THEN ai_review_credits_used+1 ELSE 1 END, ai_review_credits_month=%s WHERE company_id=current_setting('xm.workspace_id')''',
+                (month, month))
+        conn.commit()
+        return run_with_batches(conn, run_id)
 
 
 RESULT_FIELDS = '''a.id,a.position,a.direction,a.source_entity_id,a.target_entity_id,a.buyer_entity_id,a.listing_entity_id,
@@ -1365,20 +1631,31 @@ def _result(row):
 
 
 @router.get('/review-runs/{run_id}/results')
-def run_results(run_id: uuid.UUID, decision: Literal['all', 'recommend', 'reject', 'unsure', 'failed', 'pending'] = 'all'):
+def run_results(run_id: uuid.UUID, decision: Literal['all', 'recommend', 'reject', 'unsure', 'failed', 'pending'] = 'all',
+                part: uuid.UUID | None = None):
+    """The results of the whole start (every batch) per person; ``part`` narrows them to one batch of the start."""
     with connect() as conn:
-        run = run_summary(conn, run_id)
-        clause, params = '', [run_id]
+        run = run_with_batches(conn, run_id)
+        labels = {batch['id']: (batch['payload'] or {}).get('batch_label') for batch in run.get('batches') or []} if run.get('start') else {}
+        ids = list(labels) or [run_id]
+        if part is not None:
+            if part not in ids:
+                raise HTTPException(404, 'This batch is not part of the review.')
+            ids = [part]
+        clause, params = '', [ids]
         if decision in DECISIONS:
             clause = " AND a.status='done' AND coalesce(a.override_decision,a.decision)=%s"
             params.append(decision)
         elif decision in ('failed', 'pending'):
             clause = ' AND a.status=%s'
             params.append(decision)
-        rows = conn.execute(f'''SELECT {RESULT_FIELDS} {RESULT_FROM}
-          WHERE a.run_id=%s AND a.company_id=current_setting('xm.workspace_id'){clause} ORDER BY a.position''', params).fetchall()
+        rows = conn.execute(f'''SELECT {RESULT_FIELDS},a.run_id {RESULT_FROM}
+          WHERE a.run_id=ANY(%s) AND a.company_id=current_setting('xm.workspace_id'){clause} ORDER BY a.position''', params).fetchall()
+    order = {value: index for index, value in enumerate(ids)}
+    rows.sort(key=lambda row: (order.get(row['run_id'], 0), row['position']))
     groups = {}
     for row in rows:
+        row['batch_label'] = labels.get(row['run_id'])
         group = groups.setdefault(row['group_key'], {'key': row['group_key'], 'title': row['group_title'], 'items': [],
                                                      'counts': {name: 0 for name in (*DECISIONS, 'failed', 'pending')}})
         group['items'].append(_result(row))
@@ -1395,8 +1672,9 @@ class Override(BaseModel):
 
 @router.put('/reviews/{review_id}/override')
 def override_review(review_id: int, payload: Override, request: Request):
-    """An admin's decision for a pair. It applies to both directions of the same buyer/listing pair in the run
-    (the pair appears once under the listing's person and once under the buyer's); ``null`` returns to the AI's decision."""
+    """An admin's decision for a pair. It applies to both directions of the same buyer/listing pair in the review (every
+    batch of its start; the pair appears once under the listing's person and once under the buyer's); ``null`` returns
+    to the AI's decision."""
     user = current_user(request)
     with connect() as conn:
         row = conn.execute('''SELECT id,run_id,buyer_entity_id,listing_entity_id FROM xm.ai_reviews
@@ -1405,9 +1683,9 @@ def override_review(review_id: int, payload: Override, request: Request):
             raise HTTPException(404, 'Only a finished review can be overridden.')
         changed = conn.execute('''UPDATE xm.ai_reviews SET override_decision=%s,override_by=%s,
             override_at=CASE WHEN %s::text IS NULL THEN NULL ELSE now() END
-          WHERE company_id=current_setting('xm.workspace_id') AND status='done' AND run_id=%s
+          WHERE company_id=current_setting('xm.workspace_id') AND status='done' AND run_id=ANY(%s)
             AND (id=%s OR (buyer_entity_id=%s AND listing_entity_id=%s)) RETURNING id''',
-          (payload.decision, user['id'] if payload.decision else None, payload.decision, row['run_id'], review_id,
+          (payload.decision, user['id'] if payload.decision else None, payload.decision, start_run_ids(conn, row['run_id']), review_id,
            row['buyer_entity_id'], row['listing_entity_id'])).fetchall()
         conn.commit()
         result = conn.execute(f'''SELECT {RESULT_FIELDS} {RESULT_FROM}
@@ -1509,6 +1787,57 @@ def export_approved(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'g
     return people_file(people, group_by, company['company_name'], output, export_name(run))
 
 
+def _folder(label):
+    return re.sub(r'[^A-Za-z0-9]+', '-', str(label or '')).strip('-')[:40] or 'Review'
+
+
+@router.get('/review-runs/{run_id}/export-start')
+def export_start(run_id: uuid.UUID, output: Literal['grouped', 'single'] = 'grouped'):
+    """One download for the whole start, ready once every batch has finished: a ZIP in which the company batches are
+    merged and every special sales batch is kept apart, named by its sales. ``grouped``: one PDF per person (company
+    pairs at the top of the ZIP, or under "Company" when the start has special batches; each special batch in a
+    folder "Sales-<name>"); ``single``: one PDF per part ("Company.pdf", "Sales-<name>.pdf")."""
+    from export_all import group_filename, merge_pdf_parts, person_pdf_parts, section_counts, selection_people
+    with connect() as conn:
+        run = run_with_batches(conn, run_id)
+        batches = run.get('batches') if run.get('start') else [run]
+        if any(batch['status'] in ('queued', 'running') for batch in batches):
+            raise HTTPException(409, 'The download is ready when every batch of this review has finished.')
+        company = company_row(conn)
+        group_by = company['listing_group_by'] or 'sender'
+        parts, merged = [], []
+        for batch in batches:
+            selected = approved_pairs(conn, batch)
+            if (batch['payload'] or {}).get('sales_batch'):
+                parts.append(('Sales-' + _folder(((batch['payload'] or {}).get('batch_label') or '').removeprefix('Sales ')), selected))
+            else:  # company batches keep the review order: batch 1 first
+                offset = (batch['payload'] or {}).get('batch_index') or 0
+                merged.extend((direction, source, target, offset * 1_000_000 + position) for direction, source, target, position in selected)
+        parts.insert(0, ('Company', merged))
+        parts = [(name, selection_people(conn, selected, group_by)) for name, selected in parts if selected]
+    if not parts:
+        raise HTTPException(404, 'AI Review has not recommended any pair in this review.')
+    generated_at = datetime.now(timezone.utc)
+    nested = len(parts) > 1 or parts[0][0] != 'Company'
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as bundle:
+        for name, people in parts:
+            files = [person_pdf_parts(person, group_by, company['company_name'], generated_at) for person in people]
+            if output == 'single':
+                content, _ = merge_pdf_parts(*files)
+                bundle.writestr(f'{name}.pdf', content)
+                continue
+            for index, (person, pdf_parts) in enumerate(zip(people, files)):
+                content, count = merge_pdf_parts(pdf_parts)
+                metadata = {'key': person['key'], 'group_by': group_by, 'contact_name': person['contact_name'],
+                            'phone': person['phone'], 'combined': True,
+                            'sections': {d: section_counts(items)['sources'] for d, items in person['sections'].items()}}
+                filename = group_filename(index, metadata, count)
+                bundle.writestr(f'{name}/{filename}' if nested else filename, content)
+    filename = 'Saran-AI-Disetujui-Semua-Batch.zip'
+    return Response(archive.getvalue(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+
+
 # ---------------------------------------------------------------- worker
 class StopRun(Exception):
     """The whole run must stop (key rejected, no credits, model unusable)."""
@@ -1557,7 +1886,8 @@ def post_openrouter(secret, url, payload, answer_key):
         if attempt:
             _sleep(RETRY_BASE_SECONDS * 2 ** (attempt - 1))
         try:
-            status, data = http_json('POST', url, headers=headers, payload=payload, timeout=REQUEST_TIMEOUT)
+            with REQUEST_SLOTS:  # the worker-wide cap on requests at a time (XM_AI_REVIEW_MAX_REQUESTS)
+                status, data = http_json('POST', url, headers=headers, payload=payload, timeout=REQUEST_TIMEOUT)
         except TransportError as exc:
             last = f'network error: {exc}'
             continue
@@ -1645,12 +1975,50 @@ def _finish(conn, run_id, status, error=None):
       WHERE id=%s AND status IN ('queued','running')''', (status, error, run_id))
 
 
+class StartStopped(Exception):
+    """Another batch of the same start stopped it (key rejected, no credits, the same client error everywhere)."""
+
+
+_STOPPED_STARTS = set()  # batch groups stopped by a key-level error; requests of their other batches are not sent
+_STOPPED_LOCK = threading.Lock()
+
+
+def _start_of(run):
+    return start_group(run)
+
+
+def _fail_start(conn, run, error):
+    """Stop ``run`` and, when it is one batch of a start, every other active batch of that start with the same error:
+    a key-level stop (401, 402, deleted key, the same client error on every request) applies to the whole start."""
+    group = _start_of(run)
+    if group:  # one batch at a time stops its start (two batches stopping each other would deadlock)
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4054))", (group,))
+    _finish(conn, run['id'], 'failed', error)
+    if group:
+        with _STOPPED_LOCK:
+            if len(_STOPPED_STARTS) > 1000:
+                _STOPPED_STARTS.clear()
+            _STOPPED_STARTS.add(group)
+        conn.execute("""UPDATE xm.ai_review_runs SET status='failed',error=coalesce(error,%s),finished_at=now()
+          WHERE company_id=%s AND payload->>'batch_group'=%s AND status IN ('queued','running')""", (error, run['company_id'], group))
+
+
+def _review_unless_stopped(secret, run, item):
+    group = _start_of(run)
+    if group and group in _STOPPED_STARTS:
+        raise StartStopped()
+    return review_one(secret, run, item)
+
+
 def process_run_chunk(run_id, chunk=CHUNK):
     """Review up to ``chunk`` pending pairs of one run (inside its workspace scope)."""
     with connect() as conn:
         run = conn.execute('SELECT * FROM xm.ai_review_runs WHERE id=%s AND company_id=%s', (run_id, workspace_id())).fetchone()
         if not run or run['status'] not in ('queued', 'running'):
             return
+        if _start_of(run):  # active again after a stop: the start was retried, so its requests are sent again
+            with _STOPPED_LOCK:
+                _STOPPED_STARTS.discard(_start_of(run))
         items = conn.execute('''SELECT id,direction,input_hash,buyer_text,listing_text,hints FROM xm.ai_reviews
           WHERE run_id=%s AND status='pending' ORDER BY position LIMIT %s''', (run_id, chunk)).fetchall()
         if not items:
@@ -1678,29 +2046,31 @@ def process_run_chunk(run_id, chunk=CHUNK):
         if not calls:
             return
         if not run['key_id']:
-            _finish(conn, run_id, 'failed', 'The API key of this run was deleted.')
+            _fail_start(conn, run, 'The API key of this run was deleted.')
             conn.commit()
             return
         try:
             found = key_secret(conn, run['key_id'], workspace_id())
         except SecretUnavailable as exc:
-            _finish(conn, run_id, 'failed', str(exc))
+            _fail_start(conn, run, str(exc))
             conn.commit()
             return
         if not found:
-            _finish(conn, run_id, 'failed', 'The API key of this run was deleted.')
+            _fail_start(conn, run, 'The API key of this run was deleted.')
             conn.commit()
             return
         secret = found[1]
     results, stop, client_errors = {}, None, []
     executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENCY)
-    futures = {executor.submit(review_one, secret, run, item): item for item in calls}
+    futures = {executor.submit(_review_unless_stopped, secret, run, item): item for item in calls}
     try:
         for future, item in futures.items():
             if future.cancelled():  # never sent because the run stopped: the pair stays pending
                 continue
             try:
                 results[item['input_hash']] = future.result()
+            except StartStopped:  # another batch of the start hit a key-level stop: never sent, stays pending
+                continue
             except StopRun as exc:
                 stop = str(exc)
                 for other in futures:
@@ -1717,12 +2087,16 @@ def process_run_chunk(run_id, chunk=CHUNK):
         for key, result in results.items():
             _store(conn, run_id, key, result)
         conn.execute('UPDATE xm.ai_review_runs SET heartbeat_at=now() WHERE id=%s', (run_id,))
+        conn.commit()
+        # Short transactions of their own: batches running at the same time share the key row and stop each other, so no
+        # transaction holds one of those locks while it waits for another.
         conn.execute('UPDATE xm.ai_keys SET last_used_at=now() WHERE id=%s', (run['key_id'],))
+        conn.commit()
         if stop:
-            _finish(conn, run_id, 'failed', stop)
+            _fail_start(conn, run, stop)
         elif client_errors and len(client_errors) == len(calls) and len(set(client_errors)) == 1:
             # Every request of the chunk was refused the same way (unknown model, bad request): stop instead of paying for more.
-            _finish(conn, run_id, 'failed', client_errors[0])
+            _fail_start(conn, run, client_errors[0])
         conn.commit()
 
 
@@ -1741,13 +2115,75 @@ def process_next_review(chunk=CHUNK):
     return True
 
 
-def review_loop():
-    """The worker's review thread: separate from the import/maintenance loop, so a long run never delays those."""
+def pick_runs(slots, busy):
+    """Up to ``slots`` active runs to work on next, besides the ``busy`` ones ({run_id: company_id}); marked running.
+
+    Fair between companies: each pick goes to the company with the fewest runs in progress, so one company's big
+    start never takes every slot while another company waits; inside a company the oldest start comes first, its
+    batches in order. The batches of one start therefore run at the same time when slots are free."""
+    if slots <= 0:
+        return []
+    with connect() as conn:
+        rows = conn.execute("""SELECT id,company_id FROM xm.ai_review_runs WHERE status IN ('queued','running')
+          ORDER BY created_at,coalesce((payload->>'batch_index')::int,1),id""").fetchall()
+        load = Counter(busy.values())
+        waiting = [(index, row) for index, row in enumerate(rows) if row['id'] not in busy]
+        picked = []
+        while waiting and len(picked) < slots:
+            entry = min(waiting, key=lambda pair: (load[pair[1]['company_id']], pair[0]))
+            waiting.remove(entry)
+            load[entry[1]['company_id']] += 1
+            picked.append(entry[1])
+        if picked:
+            conn.execute("""UPDATE xm.ai_review_runs SET status='running',started_at=coalesce(started_at,now()),heartbeat_at=now()
+              WHERE id=ANY(%s) AND status IN ('queued','running')""", ([row['id'] for row in picked],))
+            conn.commit()
+    return picked
+
+
+def _review_chunk(run_id, company_id):
+    with workspace_scope(company_id):
+        process_run_chunk(run_id)
+
+
+def review_loop(idle_exit=False):
+    """The worker's review thread: separate from the import/maintenance loop, so a long run never delays those.
+
+    With parallel batches (``parallel_batches()``) up to ``RUN_SLOTS`` runs get a chunk at the same time (``pick_runs``
+    shares them fairly), every OpenRouter request inside the worker-wide ``REQUEST_SLOTS`` cap. Otherwise (rollback:
+    XM_AI_REVIEW_BATCHES=1 or review-v5) one chunk of the oldest active run at a time, as before. ``idle_exit``
+    (tests) returns once nothing is left to do."""
     poll = float(os.getenv('WORKER_POLL_SECONDS', '2'))
+    pool, busy, resting = None, {}, {}  # busy: run_id -> (future, company_id); resting: run_id -> time its chunk failed
     while True:
         try:
-            if process_next_review():
+            for run_id in [run_id for run_id, (future, _) in busy.items() if future.done()]:
+                future, _ = busy.pop(run_id)
+                if future.exception() is not None:
+                    exc = future.exception()
+                    print(f'AI Review chunk failed: {type(exc).__name__}: {exc}', flush=True)
+                    resting[run_id] = time.monotonic()
+            if not parallel_batches() and not busy:
+                if process_next_review():
+                    continue
+                if idle_exit:
+                    return
+                time.sleep(poll)
                 continue
+            if parallel_batches():
+                now = time.monotonic()
+                resting = {run_id: since for run_id, since in resting.items() if now - since < poll}
+                if pool is None:
+                    pool = ThreadPoolExecutor(max_workers=RUN_SLOTS, thread_name_prefix='ai-review-run')
+                taken = {run_id: company for run_id, (_, company) in busy.items()}
+                taken.update({run_id: None for run_id in resting})  # a run whose chunk just failed rests one poll
+                for row in pick_runs(RUN_SLOTS - len(busy), taken):
+                    busy[row['id']] = (pool.submit(_review_chunk, row['id'], row['company_id']), row['company_id'])
+            if busy:
+                wait([future for future, _ in busy.values()], timeout=poll, return_when=FIRST_COMPLETED)
+                continue
+            if idle_exit and not resting:
+                return
         except Exception as exc:
             print(f'AI Review chunk failed: {type(exc).__name__}: {exc}', flush=True)
         time.sleep(poll)

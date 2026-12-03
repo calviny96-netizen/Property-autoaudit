@@ -120,7 +120,8 @@ class JevCase(V4Case):
     def setUp(self):
         super().setUp()
         self.fake = FakeOpenRouter()
-        for item in (patch.dict(os.environ, {'XM_SECRET_KEY': 'jev-test-secret'}), patch('ai_review.http_json', self.fake),
+        # XM_AI_REVIEW_BATCHES=1: these tests cover one run per start (the rollback flow); ParallelBatchTests cover the default.
+        for item in (patch.dict(os.environ, {'XM_SECRET_KEY': 'jev-test-secret', 'XM_AI_REVIEW_BATCHES': '1'}), patch('ai_review.http_json', self.fake),
                      patch('ai_review._sleep', lambda seconds: None)):
             item.start()
             self.addCleanup(item.stop)
@@ -395,12 +396,12 @@ class RunTests(JevCase):
         self.assertEqual((sales['phone'], sales['label'], sales['strict_location'], sales['strict_size']), (SALES_A, 'Sari', True, False))
         self.assertIn('- Strict location:', sales['rules'])
         self.assertIn('Custom AI Review prompt for this sales:\nHanya tawarkan', sales['rules'])
-        # Opening either part lists both; the run list shows both.
+        # Opening either part lists both; the run list shows the start once (its first part, with the counts of both).
         self.assertEqual([b['id'] for b in self.call(self.boss, f"/ai/review-runs/{batches[1]['id']}")['batches']], [b['id'] for b in batches])
-        self.assertEqual({r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']}, {b['id'] for b in batches})
-        # The parts of one start never share a created_at, so the run list and the worker keep their order (Company setting first).
+        listed = self.call(self.boss, '/ai/review-runs')['runs']
+        self.assertEqual([(r['id'], r['start']['total']) for r in listed], [(batches[0]['id'], estimate['pairs'])])
+        # The parts of one start never share a created_at, so the worker keeps their order (Company setting first).
         self.assertLess(batches[0]['created_at'], batches[1]['created_at'])
-        self.assertEqual([r['id'] for r in self.call(self.boss, '/ai/review-runs')['runs']], [b['id'] for b in reversed(batches)])
         self.assertEqual([ai_review.export_name(b) for b in batches], ['Saran-AI-Disetujui-Company-setting', 'Saran-AI-Disetujui-Sales-Sari'])
         self.work()
         chats = [chat['payload']['messages'] for chat in self.fake.chats()]
@@ -763,3 +764,263 @@ class AnswerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ParallelBatchTests(JevCase):
+    """The default since 3 December 2026: company batches plus one special batch per sales preference, reviewed at the
+    same time, shown and downloaded as one review."""
+
+    def setUp(self):
+        super().setUp()
+        item = patch.dict(os.environ, {'XM_AI_REVIEW_BATCHES': '4', 'WORKER_POLL_SECONDS': '0.01'})
+        item.start()
+        self.addCleanup(item.stop)
+
+    def drain(self):
+        """The worker's real review loop until nothing is left (in a thread, so a hang fails the test)."""
+        failure = []
+
+        def loop():
+            try:
+                ai_review.review_loop(idle_exit=True)
+            except Exception as exc:  # pragma: no cover - reported below
+                failure.append(exc)
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        thread.join(60)
+        self.assertFalse(thread.is_alive(), 'the review loop did not finish')
+        self.assertEqual(failure, [])
+
+    def sari(self, **preferences):
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A], 'labels': {SALES_A: 'Sari'}})
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_A, 'preferences': preferences or {
+            'strict_location': True, 'review_instructions': 'Hanya tawarkan listing di kota yang diminta'}})
+
+    def test_settings_clamp_and_split_keeps_texts_together(self):
+        for value, expected in (('9', 5), ('0', 1), ('3', 3), ('x', 4), (' 2 ', 2)):
+            with patch.dict(os.environ, {'XM_AI_REVIEW_BATCHES': value}):
+                self.assertEqual(ai_review.batch_setting(), expected, value)
+        with patch.dict(os.environ, {'XM_AI_REVIEW_BATCHES': '1'}):
+            self.assertFalse(ai_review.parallel_batches())
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            self.assertFalse(ai_review.parallel_batches())
+        self.assertTrue(ai_review.parallel_batches())
+        items = [{'position': index, 'input_hash': key} for index, key in enumerate('aabcddeefg')]
+        parts = ai_review.split_company(items, 4)
+        self.assertEqual([''.join(item['input_hash'] for item in part) for part in parts], ['aab', 'cdd', 'ee', 'fg'])
+        self.assertEqual([item['position'] for part in parts for item in part], list(range(10)))  # review order kept
+        self.assertEqual(len(ai_review.split_company(items[:2], 4)), 1)  # one text: one batch
+        # The same texts later in the order stay with their first batch.
+        mixed = [{'position': index, 'input_hash': key} for index, key in enumerate('abcda')]
+        self.assertEqual([[item['position'] for item in part] for part in ai_review.split_company(mixed, 2)], [[0, 1, 4], [2, 3]])
+
+    def test_one_start_is_planned_as_company_batches_and_a_sales_batch_and_downloads_once(self):
+        self.seed()
+        self.add_key()
+        self.sari()
+        estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK})
+        self.assertEqual([(b['label'], b['kind']) for b in estimate['sales_batches']],
+                         [('Company batch 1', 'company'), ('Company batch 2', 'company'), ('Sales Sari', 'sales')])
+        self.assertEqual(sum(b['pairs'] for b in estimate['sales_batches']), estimate['pairs'])
+        used = self.call(self.boss, '/ai/credits')['used']
+        run = self.start()
+        batches = run['batches']
+        self.assertEqual([b['payload']['batch_label'] for b in batches], ['Company batch 1', 'Company batch 2', 'Sales Sari'])
+        self.assertEqual([b['payload']['batch_kind'] for b in batches], ['company', 'company', 'sales'])
+        self.assertEqual([b['payload']['credits_charged'] for b in batches], [1, 0, 0])
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)  # one start, one credit
+        self.assertEqual([b['payload']['sales_batch'] is None for b in batches], [True, True, False])
+        # Both directions of a pair (the same texts) are in one batch.
+        start = run['start']
+        self.assertEqual((start['status'], start['finished'], start['batch_count'], start['total'], start['pending'], start['credits_charged']),
+                         ('queued', False, 3, estimate['pairs'], estimate['pairs'], 1))
+        # The review list shows the start once, with the counts of every batch.
+        listed = self.call(self.boss, '/ai/review-runs')['runs']
+        self.assertEqual([(r['id'], r['start']['total']) for r in listed], [(run['id'], estimate['pairs'])])
+        # The download waits for every batch.
+        self.call(self.boss, f"/ai/review-runs/{run['id']}/export-start", status=409)
+        self.drain()
+        done = self.call(self.boss, f"/ai/review-runs/{batches[2]['id']}")  # any batch opens the whole start
+        self.assertEqual([b['status'] for b in done['batches']], ['completed'] * 3)
+        self.assertEqual((done['start']['status'], done['start']['finished'], done['start']['done']), ('completed', True, estimate['pairs']))
+        self.assertEqual(len(self.fake.chats()), estimate['unique_inputs'])  # every text once, over all batches
+        # Results: the whole start by default (each item names its batch), or one batch.
+        results = self.call(self.boss, f"/ai/review-runs/{run['id']}/results")
+        items = [item for group in results['groups'] for item in group['items']]
+        self.assertEqual(len(items), estimate['pairs'])
+        self.assertEqual({item['batch_label'] for item in items}, {'Company batch 1', 'Company batch 2', 'Sales Sari'})
+        only = self.call(self.boss, f"/ai/review-runs/{run['id']}/results?part={batches[2]['id']}")
+        self.assertEqual({item['batch_label'] for group in only['groups'] for item in group['items']}, {'Sales Sari'})
+        self.call(self.boss, f"/ai/review-runs/{run['id']}/results?part={uuid.uuid4()}", status=404)
+        # One ZIP: the company batches merged, the special batch apart and named by its sales.
+        with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{run['id']}/export-start"))) as bundle:
+            names = bundle.namelist()
+        self.assertEqual({name.split('/')[0] for name in names}, {'Company', 'Sales-Sari'}, names)
+        self.assertTrue(all(name.endswith('.pdf') and name.count('/') == 1 for name in names), names)
+        with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{run['id']}/export-start?output=single"))) as bundle:
+            self.assertEqual(sorted(bundle.namelist()), ['Company.pdf', 'Sales-Sari.pdf'])
+        # The per-batch export stays available.
+        self.assertTrue(self.call(self.boss, f"/ai/review-runs/{batches[2]['id']}/export"))
+        self.call(self.staff, f"/ai/review-runs/{run['id']}/export-start", status=403)
+
+    def test_batches_run_at_the_same_time_within_the_request_cap(self):
+        self.seed()
+        self.add_key()
+        state = {'now': 0, 'max': 0}
+        lock = threading.Lock()
+
+        def slow(payload):
+            with lock:
+                state['now'] += 1
+                state['max'] = max(state['max'], state['now'])
+            try:
+                import time
+                time.sleep(0.3)
+                return default_chat(payload)
+            finally:
+                with lock:
+                    state['now'] -= 1
+        self.fake.chat = slow
+        windows = dict(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
+        with patch('ai_review.MAX_CONCURRENCY', 1):  # one request at a time inside a run: overlap means batches overlap
+            run = self.start(**windows)
+            self.assertEqual(len(run['batches']), 3)  # three texts: three company batches
+            self.drain()
+            self.assertGreaterEqual(state['max'], 2)
+            self.assertEqual(self.call(self.boss, f"/ai/review-runs/{run['id']}")['start']['status'], 'completed')
+            # The worker-wide cap holds over all batches.
+            state['max'] = 0
+            with patch('ai_review.REQUEST_SLOTS', threading.BoundedSemaphore(1)):
+                again = self.start(ignore_reviewed=True, custom_prompt='Periksa area dengan teliti.', **windows)
+                self.drain()
+            self.assertEqual(state['max'], 1)
+            self.assertEqual(self.call(self.boss, f"/ai/review-runs/{again['id']}")['start']['done'], again['start']['total'])
+
+    def test_key_level_stop_stops_every_batch_of_the_start(self):
+        self.seed()
+        self.add_key()
+        self.sari()
+        self.fake.chat = lambda payload: (401, {'error': {'code': 401, 'message': 'No auth credentials found'}})
+        run = self.start()
+        self.drain()
+        stopped = self.call(self.boss, f"/ai/review-runs/{run['id']}")
+        self.assertEqual([b['status'] for b in stopped['batches']], ['failed'] * len(stopped['batches']))
+        self.assertTrue(all('401' in b['error'] for b in stopped['batches']))
+        self.assertEqual((stopped['start']['status'], stopped['start']['done'], stopped['start']['finished']), ('failed', 0, True))
+        self.assertIn('API key', stopped['start']['error'])
+        self.assertLessEqual(len(self.fake.chats()), len(stopped['batches']))  # no batch keeps paying after the stop
+
+    def test_runs_are_shared_fairly_between_companies(self):
+        self.seed()
+        self.add_key()
+        run = self.start()
+        mine = self.company['company_id']
+        other, _, _ = self.make_company('Other batches')
+        theirs = uuid.uuid4()
+        with connect() as conn:
+            conn.execute('''INSERT INTO xm.ai_review_runs(id,company_id,model,prompt_version,group_by,payload,created_at)
+              SELECT %s,%s,model,prompt_version,group_by,'{}',clock_timestamp() FROM xm.ai_review_runs WHERE id=%s''',
+              (theirs, other['company_id'], run['id']))
+            conn.commit()
+        # The other company started later, yet gets the second slot: each pick goes to the company with the fewest runs.
+        picked = ai_review.pick_runs(2, {})
+        self.assertEqual([row['company_id'] for row in picked], [mine, other['company_id']])
+        self.assertEqual(str(picked[0]['id']), run['batches'][0]['id'])
+        # With the other company busy, this company's next batches follow in order.
+        busy = {row['id']: row['company_id'] for row in picked}
+        self.assertEqual([str(row['id']) for row in ai_review.pick_runs(5, busy)], [b['id'] for b in run['batches'][1:]])
+
+    def test_ignore_memory_matching_and_cancel_cover_every_batch(self):
+        self.seed()
+        self.add_key()
+        windows = dict(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
+        first = self.start(**windows)
+        self.drain()
+        calls = len(self.fake.chats())
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK))['pairs'], 0)
+        second = self.start(ignore_reviewed=True, **windows)
+        self.assertEqual(second['start']['total'], first['start']['total'])
+        self.assertTrue(all(b['payload']['ignore_reviewed'] for b in second['batches']))
+        # While any batch is live its pairs stay reserved.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK, ignore_reviewed=True))['pairs'], 0)
+        self.drain()
+        self.assertEqual(len(self.fake.chats()), calls)  # the same texts reuse the answers
+        done = self.call(self.boss, f"/ai/review-runs/{second['id']}")['start']
+        self.assertEqual((done['status'], done['cached']), ('completed', first['start']['total']))
+        # Cancelling one batch cancels the whole start.
+        third = self.start(ignore_reviewed=True, custom_prompt='Lebih ketat soal harga.', **windows)
+        cancelled = self.call(self.boss, f"/ai/review-runs/{third['batches'][1]['id']}/cancel", 'POST')
+        self.assertEqual([b['status'] for b in cancelled['batches']], ['cancelled'] * len(third['batches']))
+        self.assertEqual(cancelled['start']['status'], 'cancelled')
+        self.drain()
+        self.assertEqual(len(self.fake.chats()), calls)
+
+    def test_rollback_switches_keep_one_run(self):
+        self.seed()
+        self.add_key()
+        for env in ({'XM_AI_REVIEW_BATCHES': '1'}, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            with patch.dict(os.environ, env):
+                estimate = self.call(self.boss, '/ai/review-runs/estimate', 'POST', {'model': DEEPSEEK, 'ignore_reviewed': True})
+                self.assertNotIn('sales_batches', estimate)
+                run = self.start(ignore_reviewed=True)
+                self.assertNotIn('batches', run)
+                self.assertNotIn('start', run)
+                self.assertFalse({'batch_group', 'batch_label', 'batch_kind'} & set(run['payload']))
+                self.work()  # the one-run-at-a-time worker of before
+                self.assertEqual(self.call(self.boss, f"/ai/review-runs/{run['id']}")['status'], 'completed')
+                # The download of the whole start is the run's own download.
+                with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{run['id']}/export-start"))) as bundle:
+                    self.assertTrue(all('/' not in name for name in bundle.namelist()))
+        self.assertEqual(run['prompt_version'], 'review-v5')
+
+    def test_retry_reviews_what_a_stop_left_for_one_credit_with_the_current_key(self):
+        self.seed()
+        self.add_key()
+        self.fake.chat = lambda payload: (401, {'error': {'code': 401, 'message': 'No auth credentials found'}})
+        run = self.start()
+        self.drain()
+        stopped = self.call(self.boss, f"/ai/review-runs/{run['id']}")['start']
+        self.assertEqual((stopped['status'], stopped['done']), ('failed', 0))
+        # A new key is added after the stop and becomes the default: the retry uses it.
+        new = self.add_key(label='New key', secret=OTHER_SECRET)
+        self.call(self.admin, f"/ai/keys/{new['id']}/default", 'POST', owner=self.user)
+        self.fake.chat = default_chat
+        sent = len(self.fake.chats())
+        used = self.call(self.boss, '/ai/credits')['used']
+        self.call(self.staff, f"/ai/review-runs/{run['id']}/retry", 'POST', status=403)
+        again = self.call(self.boss, f"/ai/review-runs/{run['batches'][1]['id']}/retry", 'POST')  # any batch retries the start
+        self.assertEqual(again['start']['status'], 'queued')
+        self.assertEqual({b['key_id'] for b in again['batches']}, {new['id']})
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+        self.assertEqual((again['start']['credits_charged'], again['batches'][0]['payload']['retries']), (2, 1))
+        self.call(self.boss, f"/ai/review-runs/{run['id']}/retry", 'POST', status=409)  # still running
+        self.drain()
+        done = self.call(self.boss, f"/ai/review-runs/{run['id']}")['start']
+        self.assertEqual((done['status'], done['done'], done['failed'], done['pending']), ('completed', done['total'], 0, 0))
+        chats = self.fake.chats()[sent:]
+        self.assertTrue(chats)
+        self.assertTrue(all(chat['headers']['Authorization'] == 'Bearer ' + OTHER_SECRET for chat in chats))
+        nothing = self.call(self.boss, f"/ai/review-runs/{run['id']}/retry", 'POST', status=400)
+        self.assertIn('already has an answer', json.dumps(nothing))
+        self.assertEqual(self.call(self.boss, '/ai/credits')['used'], used + 1)
+
+
+class PromptTextTests(unittest.TestCase):
+    """What split_contact takes for a signature must not hide the request (3 December 2026, a Kota Batu buyer)."""
+
+    BUYER = ('Sy sedang mencari tanah utk buyer serius, bagi teman2 yg memiliki listing tanah/informasi tanah yg dijual, '
+             'bisa hubungi sy.\n\nRequest buyer :\n\n✅️lokasi kota Batu \n✅️luas -/+ 1000m\n✅️SHM/SHGB\n\nThanks🙏')
+
+    def test_a_request_after_hubungi_reaches_the_ai_without_phones(self):
+        text = ai_review.prompt_text({'raw_text': self.BUYER + '\nWA 081234567890 https://wa.me/6281234567890'})
+        self.assertIn('lokasi kota Batu', text)
+        self.assertIn('luas -/+ 1000m', text)
+        self.assertNotIn('081234567890', text)
+        self.assertNotIn('wa.me', text)
+
+    def test_a_plain_signature_and_an_agency_tagline_stay_out(self):
+        listing = 'Dijual kavling tanah Bukit Palma\nLuas 182 m2\nHarga 3,85 jt per m2\n\nHub LILY\nKonig Property\n081252833325'
+        self.assertNotIn('LILY', ai_review.prompt_text({'raw_text': listing}))
+        tagline = ('Dijual rumah Pakuwon LT 150 Harga 3 M\n\nHubungi :\n*Jimmy Lee* |\n*Winston Property*\n\n'
+                   '*JUAL | BELI | SEWA | KPR PROPERTY*')
+        self.assertNotIn('Jimmy', ai_review.prompt_text({'raw_text': tagline}))

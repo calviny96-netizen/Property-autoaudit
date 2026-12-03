@@ -149,7 +149,7 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
       attempt.current = null;
       const parts = run.batches && run.batches.length > 1 ? run.batches : null;
       toast.success('AI Review started', { description: parts
-        ? `${countLabel(parts.reduce((sum, batch) => sum + batch.total, 0), 'pair')} in ${parts.length} reviews: sales with their own preference are reviewed separately. You can leave this page.`
+        ? `${countLabel(parts.reduce((sum, batch) => sum + batch.total, 0), 'pair')} in ${parts.length} batches reviewed at the same time; sales with their own preference get their own batch. You can leave this page.`
         : `${countLabel(run.total, 'pair')} are being reviewed. You can leave this page.` });
       onStarted(run);
     } catch (reason) { setStartError(errorMessage(reason, 'The review could not be started. Please try again.')); } finally { setStarting(false); credits.reload(); }
@@ -389,7 +389,7 @@ function EstimateBox({ estimate, error, onRetry, unit, ignoreReviewed }: { estim
       )}
       {estimate.sales_batches && estimate.sales_batches.length > 0 && (
         <p className="text-caption text-muted">
-          Split into {countLabel(estimate.sales_batches.length, 'review')}, each with its own rules (one credit in total):{' '}
+          Reviewed as {countLabel(estimate.sales_batches.length, 'batch', 'batches')} at the same time, one download when all are finished (one credit in total):{' '}
           {estimate.sales_batches.map((batch) => `${batch.label} (${countLabel(batch.pairs, 'pair')})`).join(', ')}.
         </p>
       )}

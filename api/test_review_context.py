@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import ai_review
 from location_index import LocationIndex, parse_table
-from review_context import (Knowledge, company_tolerances, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
+from review_context import (Knowledge, company_tolerances, prompt_glossary, engine_location, knowledge_text, row_phones, sales_preferences, strict_preferences,
                             tolerance_values)
 from test_location_index import table
 
@@ -54,6 +54,37 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(terms['aang'], 'Aang Home (development Jember Raya) (cluster)')  # the location alias comes first
         self.assertEqual(list(terms)[0], 'aang')
         self.assertIn('corner plot', terms['hook'])
+
+    def test_located_places_reach_the_prompt(self):
+        entries = [{'term': 'kapas krampung', 'canonical': 'kapas krampung', 'kind': 'location', 'parent': 'surabaya timur'},
+                   {'term': 'batu', 'canonical': 'batu', 'kind': 'location', 'parent': None},
+                   {'term': 'kt', 'canonical': 'kamar tidur -- jumlah kamar', 'kind': 'synonym', 'parent': None},
+                   {'term': 'nett', 'canonical': 'nett -- harga bersih', 'kind': 'synonym', 'parent': None}]
+        kept = prompt_glossary(entries)
+        self.assertIn('kapas krampung', kept)  # repeats the word but says which area it is in
+        self.assertNotIn('batu', kept)  # repeats the word and says nothing more
+        self.assertNotIn('nett', kept)
+        item = knowledge(list(kept.values()))
+        terms = {entry['term']: entry['meaning'] for entry in item.for_pair('Cari rumah Kapas Krampung', 'Dijual rumah Royal City', [], {})['glossary']}
+        self.assertEqual(terms['kapas krampung'], 'kapas krampung (location, inside surabaya timur)')
+
+    def test_area_tree_of_a_pair(self):
+        from locations import Places
+        item = knowledge()
+        # "merr" is too generic for free text in the built-in tree; the company's own place entry makes it a place.
+        item.area_tree = Places([{'term': 'merr', 'canonical': 'merr', 'kind': 'location', 'parent': 'surabaya timur'}])
+        far = item.for_pair('Cari rumah dekat MERR', 'Dijual rumah Kapas Krampung', [], {})['areas']
+        self.assertEqual(far['buyer'][0]['place'], 'merr')
+        self.assertEqual(far['buyer'][0]['chain'][0], 'surabaya timur')
+        self.assertEqual(far['listing'][0]['kecamatan'], 'tambaksari')
+        self.assertIsNone(far['district'])  # MERR (a road) lies in no kecamatan: no district verdict
+        apart = item.for_pair('Cari rumah Jemur Andayani', 'Dijual rumah Kapas Krampung', [], {})
+        self.assertEqual(apart['areas']['district'], 'different kecamatan that do not border each other')
+        text = knowledge_text(apart)
+        self.assertIn('- buyer: jemur andayani → kecamatan wonocolo → surabaya selatan → surabaya', text)
+        self.assertIn('- buyer and listing: different kecamatan that do not border each other', text)
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            self.assertNotIn('areas', item.for_pair('Cari rumah Jemur Andayani', 'Dijual rumah Kapas Krampung', [], {}))
 
     def test_neighbours_from_the_table_when_the_engine_gives_no_location(self):
         item = knowledge()
@@ -120,7 +151,16 @@ class ToleranceTests(unittest.TestCase):
         tolerance = item.for_pair('Cari rumah aang 2 M', 'Dijual rumah Royal City 2,3 M', [], {})['tolerances']
         self.assertEqual(tolerance, {'price_up_pct': 20.0, 'land_down_pct': 12.0, 'land_up_pct': 15.0, 'building_down_pct': 18.0,
                                      'building_up_pct': 18.0, 'hot_floor_pct': 80.0, 'source': 'company', 'phone': None})
-        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v6')
+        self.assertEqual(ai_review.PROMPT_VERSION, 'review-v9')
+        self.assertIn('Teks buyer adalah listing', ai_review.SYSTEM_PROMPT)
+        self.assertIn('2 BR jadi 1', ai_review.SYSTEM_PROMPT)
+        self.assertNotIn('2 BR jadi 1', ai_review.SYSTEM_PROMPT_V5)
+        self.assertNotIn('Teks buyer adalah listing', ai_review.SYSTEM_PROMPT_V5)
+        self.assertNotIn('neighbouring kecamatan', ai_review.SYSTEM_PROMPT_V5)
+        # review-v7: a district or street area inside a city is not met by another district without a company distance.
+        self.assertIn('the same city alone is not enough', ai_review.SYSTEM_PROMPT)
+        self.assertIn('Never estimate distances yourself', ai_review.SYSTEM_PROMPT)
+        self.assertNotIn('Never estimate distances yourself', ai_review.SYSTEM_PROMPT_V5)
 
     def test_buyer_sales_first_then_listing_sales_and_unset_fields_follow_the_company(self):
         item = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}, self.LISTING_SALES: {'price_up_pct': 10.0, 'land_down_pct': 5.0}})
@@ -256,8 +296,8 @@ class PromptRollbackTests(unittest.TestCase):
 
     def test_default_is_review_v6(self):
         with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': ''}):
-            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v6', ai_review.SYSTEM_PROMPT))
-            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v6')
+            self.assertEqual((ai_review.active_prompt_version(), ai_review.system_prompt()), ('review-v9', ai_review.SYSTEM_PROMPT))
+            self.assertEqual(ai_review.prompt_version_for('deepseek/deepseek-v4.1-flash'), 'review-v9')
 
     def test_review_v5_switch(self):
         prefs = {self.SALES: {'price_up_pct': 20.0, 'strict_location': True, 'strict_size': True, 'review_instructions': 'Exact only'}}
@@ -302,3 +342,38 @@ class PromptRollbackTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class IPv4FirstTests(unittest.TestCase):
+    """OpenRouter connections try IPv4 before IPv6 (the production server's IPv6 route only times out)."""
+
+    def test_ipv4_addresses_come_first(self):
+        import socket
+        v6a, v4a, v6b, v4b = ((socket.AF_INET6, 1, 6, '', ('::1', 443, 0, 0)), (socket.AF_INET, 1, 6, '', ('1.1.1.1', 443)),
+                              (socket.AF_INET6, 1, 6, '', ('::2', 443, 0, 0)), (socket.AF_INET, 1, 6, '', ('2.2.2.2', 443)))
+        self.assertEqual(ai_review.ipv4_first([v6a, v4a, v6b, v4b]), [v4a, v4b, v6a, v6b])
+
+    def test_connect_falls_back_and_uses_a_short_connect_timeout(self):
+        import socket
+        infos = [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 443, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.1.1.1', 443))]
+        tried = []
+
+        class FakeSocket:
+            def __init__(self, family, kind, proto):
+                self.family, self.timeouts = family, []
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, address):
+                tried.append(address[0])
+                if self.family == socket.AF_INET:
+                    raise OSError('IPv4 refused')
+
+            def close(self):
+                pass
+
+        with patch('socket.getaddrinfo', return_value=infos), patch('socket.socket', FakeSocket):
+            sock = ai_review.connect_ipv4_first('openrouter.ai', 443, 60, connect_timeout=5)
+        self.assertEqual(tried, ['1.1.1.1', '::1'])  # IPv4 first, then IPv6
+        self.assertEqual(sock.timeouts, [5, 60])  # short connect timeout, then the request timeout

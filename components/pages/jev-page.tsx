@@ -86,26 +86,30 @@ function ReviewList({ page, archive = false, onPage, onOpenRun }: {
           {runs.data && list.length === 0 && <EmptyState compact icon={<Bot />} title="No reviews yet" description="Start your first review on the left." />}
           {list.length > 0 && (
             <ul className="divide-y divide-separator border-t border-separator">
-              {list.map((run) => (
+              {list.map((run) => {
+                // A start split into batches is one entry with the counts of every batch.
+                const view = run.start ?? run;
+                return (
                 <li key={run.id}>
                   <button type="button" onClick={() => onOpenRun(run.id)} className="flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-surface-secondary/70 sm:px-6">
                     <span className="min-w-0 flex-1 space-y-1">
                       <span className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-semibold text-foreground">{reviewTitle(run, technical)}</span>
-                        <Chip size="sm" variant="soft" color={RUN_STATUS_COLORS[run.status]}>{RUN_STATUS_LABELS[run.status]}</Chip>
+                        <Chip size="sm" variant="soft" color={RUN_STATUS_COLORS[view.status]}>{RUN_STATUS_LABELS[view.status]}</Chip>
                       </span>
                       <span className="block text-caption text-muted">{relativeDateTime(run.created_at)}{run.created_by_name ? ` · ${run.created_by_name}` : ''}</span>
                       <span className="block text-caption text-muted">
-                        {isActiveRun(run.status) ? `${number(run.done + run.failed)} of ${countLabel(run.total, 'pair')}` : countLabel(run.total, 'pair')}
-                        {' · '}<span className="font-semibold text-success">✓ {number(run.recommend)}</span>
-                        {' · '}<span className="font-semibold text-danger">✗ {number(run.reject)}</span>
-                        {' · '}? {number(run.unsure)} · {technical ? usd(run.cost, true) : `${run.payload.credits_charged ?? 0} credit`}
+                        {isActiveRun(view.status) ? `${number(view.done + view.failed)} of ${countLabel(view.total, 'pair')}` : countLabel(view.total, 'pair')}
+                        {' · '}<span className="font-semibold text-success">✓ {number(view.recommend)}</span>
+                        {' · '}<span className="font-semibold text-danger">✗ {number(view.reject)}</span>
+                        {' · '}? {number(view.unsure)} · {technical ? usd(view.cost, true) : `${run.start?.credits_charged ?? run.payload.credits_charged ?? 0} credit`}
                       </span>
                     </span>
                     <ChevronRight className="mt-1 size-4 shrink-0 text-muted" aria-hidden="true" />
                   </button>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
           <div className="flex gap-2 px-4 py-3">

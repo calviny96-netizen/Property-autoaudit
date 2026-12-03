@@ -576,7 +576,8 @@ export type JevEstimate = {
   by_status: Record<Temperature, number>; by_direction: Record<Direction, number>;
   groups: { key: string; title: string; pairs: number }[];
   /** The reviews this start becomes when sales numbers with a preference get their own review. */
-  sales_batches?: { label: string; pairs: number }[];
+  /** The batches of the start: company batches (reviewed at the same time) and one per sales with its own preference. */
+  sales_batches?: { label: string; kind?: 'company' | 'sales'; pairs: number }[];
 };
 export type JevRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 /** The sales number of a review that was split off because that sales number has an AI Review preference (review-v6). */
@@ -585,14 +586,22 @@ export type JevSalesBatch = {
   strict_location: boolean; strict_size: boolean; custom_prompt: string | null; rules: string;
 };
 /** Present when one start was split into one review per sales number with a preference, plus the company review. */
-export type JevBatchInfo = { batch_group?: string; batch_index?: number; batch_count?: number; batch_label?: string; sales_batch?: JevSalesBatch | null };
+export type JevBatchInfo = { batch_group?: string; batch_index?: number; batch_count?: number; batch_label?: string; batch_kind?: 'company' | 'sales'; sales_batch?: JevSalesBatch | null };
+/** The whole start of a review split into batches: counts over every batch, one status; `finished` once no batch is active. */
+export type JevStart = {
+  status: JevRunStatus; error: string | null; finished: boolean; finished_at: string | null; batch_count: number; credits_charged: number;
+  total: number; done: number; failed: number; pending: number; cached: number; recommend: number; reject: number; unsure: number;
+  overrides: number; cost: number; cost_estimated: boolean; tokens_in: number; tokens_out: number;
+};
 export type JevRun = {
   id: string; model: string; model_label: string; prompt_version: string; group_by: GroupBy; status: JevRunStatus; error: string | null;
   created_at: string; started_at: string | null; finished_at: string | null; key_id: string | null; key_label: string | null;
   key_masked: string | null; created_by_name: string | null;
   payload: Partial<JevScope> & JevBatchInfo & { credits_charged?: number; model_label?: string; system_prompt?: string; decision_questions?: Record<string, unknown> }; estimate: Partial<JevEstimate>;
-  /** Every review of the same start when it was split per sales (first one first). */
+  /** Every batch (run) of the same start when it was split (first one first). */
   batches?: JevRun[];
+  /** The whole start, when it was split into batches. */
+  start?: JevStart;
   total: number; done: number; failed: number; pending: number; cached: number; recommend: number; reject: number; unsure: number;
   overrides: number; cost: number; cost_estimated: boolean; tokens_in: number; tokens_out: number;
 };
@@ -606,6 +615,8 @@ export type JevReview = {
   evidence: { source?: string[]; target?: string[] }; issues: string[]; tokens_in: number | null; tokens_out: number | null;
   cost: number | null; cost_estimated: boolean; error: string | null; override_decision: JevDecision | null;
   override_at: string | null; override_by_name: string | null; model: string; reviewed_at: string | null;
+  /** The batch of the start this pair was reviewed in (reviews split into batches). */
+  batch_label?: string | null;
 };
 export type JevResultGroup = {
   key: string; title: string | null; items: JevReview[];
