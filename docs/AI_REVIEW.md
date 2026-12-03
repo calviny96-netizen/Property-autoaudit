@@ -207,3 +207,8 @@ IPv6 route to OpenRouter only times out (two IPv6 addresses × 20 s), and every 
 falling back to IPv4. That includes every AI Review chat request. `http_json` now connects to IPv4 addresses first, each
 with a short connect timeout (`XM_OPENROUTER_CONNECT_TIMEOUT`, default 5 s), then IPv6. Through a proxy the standard
 connection is kept. Rollback: `XM_OPENROUTER_IPV4_FIRST=0`. Tests: `test_review_context.IPv4FirstTests`.
+
+### review-v9 (4 December 2026)
+
+Apartment unit types are hard: a studio is not a 1BR or 2BR, a 1BR is not a 2BR, and "2 BR jadi 1" needs at least a 2BR
+(production pair: Puncak Dharmahusada 2BR request vs a 24 m2 studio was recommended). A larger type is an issue.

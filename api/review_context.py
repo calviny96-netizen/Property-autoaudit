@@ -47,7 +47,7 @@ def prompt_choice():
     """The AI Review prompt in use: 'review-v8' (default; review-v7 plus listing-as-buyer, nearness and strictness rules), or 'review-v5' when XM_AI_REVIEW_PROMPT=review-v5 is set on the
     API and worker (a rollback without a deploy; restart them to apply). review-v5 means: no size cap without a maximum,
     no sales strict mode or custom prompt and no split per sales, exactly as before review-v6."""
-    return 'review-v5' if os.getenv('XM_AI_REVIEW_PROMPT', '').strip().lower() == 'review-v5' else 'review-v8'
+    return 'review-v5' if os.getenv('XM_AI_REVIEW_PROMPT', '').strip().lower() == 'review-v5' else 'review-v9'
 
 
 _NEAR_AREA = re.compile(r'^Listing area (?P<area>.+?) is near (?P<source>.+?); exact cluster not confirmed')
