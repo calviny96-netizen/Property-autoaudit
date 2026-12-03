@@ -189,3 +189,13 @@ distance) / different kecamatan that do not border each other. Names the built-i
 is not repeated. `XM_AI_REVIEW_PROMPT=review-v5` sends no area tree (the v5 knowledge stays the same).
 Regression: `test_review_context.KnowledgeTests.test_area_tree_of_a_pair`.
 Regression: `test_review_context.KnowledgeTests.test_located_places_reach_the_prompt`.
+
+### review-v8 (3 December 2026)
+
+From the first production run of review-v7 (100 pairs, about 6 wrong recommends). Prompt additions: a buyer text that is
+itself an offer is a reject ("Teks buyer adalah listing"); bordering kecamatan in the area tree is not a distance, and
+"dekat / tetangga / berbatasan / tidak jauh" are no reason to recommend without a company distance (examples Cempaka /
+Mawar / Pregolan vs Kertajaya Indah, Medokan Asri vs Rungkut Mapan); a landmark preference inside a named region and
+"di raya X" become "Need buyer approval" issues; point 11 covers strict "wajib" sizes, uses an industrial estate or a
+small cluster house cannot serve, and reasons for "unsure". `XM_AI_REVIEW_PROMPT=review-v5` still gives the exact v5
+prompt; earlier answers are not reused because the version changed.
