@@ -439,10 +439,20 @@ ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_down_pct numeric 
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS building_up_pct numeric CHECK (building_up_pct BETWEEN 0 AND 100);
 -- Strict mode of one sales number (prompt review-v6, off by default): strict location = only the city/area the buyer named,
 -- no nearby alternatives; strict size = a single number is a target, larger than the tolerance is a reject too. Free-text
--- instructions are added to every AI Review prompt of this sales number's pairs. Only AI Review reads them.
+-- custom prompt (review_instructions, up to 4000 characters) follows the run's additional instructions in every AI Review
+-- prompt of this sales number's pairs. Only AI Review reads them.
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS strict_location boolean NOT NULL DEFAULT false;
 ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS strict_size boolean NOT NULL DEFAULT false;
-ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS review_instructions text CHECK (char_length(review_instructions) <= 2000);
+ALTER TABLE xm.tracked_sales ADD COLUMN IF NOT EXISTS review_instructions text;
+DO $$ BEGIN
+ -- An unreleased draft had a 2000-character inline check; the limit is 4000.
+ IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='xm.tracked_sales'::regclass AND conname='tracked_sales_review_instructions_check') THEN
+  ALTER TABLE xm.tracked_sales DROP CONSTRAINT tracked_sales_review_instructions_check;
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='xm.tracked_sales'::regclass AND conname='tracked_sales_review_instructions_len') THEN
+  ALTER TABLE xm.tracked_sales ADD CONSTRAINT tracked_sales_review_instructions_len CHECK (char_length(review_instructions) <= 4000);
+ END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS xm.stock_log (
  id bigserial PRIMARY KEY,
  company_id text NOT NULL DEFAULT current_setting('xm.workspace_id'),

@@ -158,7 +158,8 @@ class SalesPreferenceHTTPTests(V4Case):
         with workspace_scope(self.company['company_id']), connect() as conn:
             self.assertEqual(Knowledge(conn).preferences, {SALES_B: {'price_up_pct': 20.0, 'strict_location': True, 'strict_size': True,
                                                                      'review_instructions': 'Hanya Sidoarjo, LT persis'}})
-        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'review_instructions': 'x' * 2001}}, status=422)
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'review_instructions': 'x' * 4001}}, status=422)
+        self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'review_instructions': 'x' * 4000}})
         blank = self.call(self.boss, '/stock/tracked/preferences', 'PUT', {'phone': SALES_B, 'preferences': {'strict_size': True, 'review_instructions': '   '}})
         self.assertEqual((blank['tracked'][0]['preferences']['strict_location'], blank['tracked'][0]['preferences']['review_instructions']), (False, None))
         with workspace_scope(self.company['company_id']), connect() as conn:

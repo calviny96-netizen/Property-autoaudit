@@ -4,7 +4,8 @@
  * "Edit preference" on the Sales watchlist: a dialog with the AI Review tolerances of one sales number
  * (PUT /stock/tracked/preferences). Only AI Review reads them, for pairs with this number's buyers or listings;
  * matching keeps the company setting. An empty field follows the company setting. The strict mode (switches and
- * instructions, prompt review-v6) is off by default and adds strict location / size rules to this number's pairs.
+ * custom prompt, prompt review-v6) is off by default and adds strict location / size rules and this sales number's own
+ * prompt to its pairs (after a run's additional instructions).
  */
 
 import { useState } from 'react';
@@ -26,13 +27,13 @@ const SHORT: Record<SalesPreferenceField, string> = {
 };
 
 const pct = (value: number) => `${decimal(value, 2)}%`;
-export const MAX_INSTRUCTIONS = 2000;
+export const MAX_INSTRUCTIONS = 4000;
 type StrictField = 'strict_location' | 'strict_size';
 const STRICT: { key: StrictField; label: string; help: string; short: string }[] = [
   { key: 'strict_location', label: 'Strict location', short: 'Strict location',
     help: 'Only the city/area the buyer named, no nearby alternatives. Areas the buyer allows (“bisa luar …”) still count.' },
   { key: 'strict_size', label: 'Strict size', short: 'Strict size',
-    help: 'A single number is a target; larger than the tolerance is a reject too. Uses the LT and LB tolerances above in both directions.' },
+    help: 'A single number is a target; the LT and LB tolerances above apply below it as well as above it.' },
 ];
 
 /** "Price +20% · LT −7.5% · Strict location · Instructions" for what is set, or '' when the number follows the company setting. */
@@ -41,7 +42,7 @@ export function preferenceSummary(preferences?: SalesPreferences | null) {
   return [
     ...PREFERENCE_FIELDS.filter((field) => preferences[field] != null).map((field) => SHORT[field] + pct(preferences[field] as number)),
     ...STRICT.filter((item) => preferences[item.key]).map((item) => item.short),
-    ...(preferences.review_instructions?.trim() ? ['Instructions'] : []),
+    ...(preferences.review_instructions?.trim() ? ['Custom prompt'] : []),
   ].join(' · ');
 }
 
@@ -62,7 +63,7 @@ export function PreferenceModal({ sales, company, busy, onClose, onSubmit }: {
 }) {
   return (
     <Modal.Backdrop isOpen={!!sales} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
-      <Modal.Container size="md" scroll="inside">
+      <Modal.Container size="lg" scroll="inside">
         {/* Mounted each time the dialog opens, so it always starts from what is saved. */}
         <Modal.Dialog>{sales && <PreferenceForm sales={sales} company={company} busy={busy} onSubmit={onSubmit} />}</Modal.Dialog>
       </Modal.Container>
@@ -147,12 +148,14 @@ function PreferenceForm({ sales, company, busy, onSubmit }: {
               </Switch.Content>
             </Switch>
           ))}
-          <TextField value={instructions} onChange={setInstructions} fullWidth isDisabled={busy} isInvalid={tried && tooLong}>
-            <Label className="text-sm font-semibold">Instructions for AI Review <span className="font-normal text-muted">(optional)</span></Label>
-            <TextArea rows={3} placeholder={'e.g. Never offer listings outside Sidoarjo.'} />
+        </fieldset>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-semibold text-foreground">Custom AI Review prompt for this sales <span className="font-normal text-muted">(optional)</span></legend>
+          <TextField value={instructions} onChange={setInstructions} fullWidth isDisabled={busy} isInvalid={tried && tooLong} aria-label="Custom AI Review prompt for this sales">
+            <TextArea rows={6} placeholder={'e.g. Only offer listings in the city the buyer asked for. Never offer land more than 15% larger than requested.'} />
           </TextField>
           <p className={`text-caption tabular-nums ${tooLong ? 'text-danger' : 'text-muted'}`}>
-            Added to every AI Review of this sales number’s pairs. {instructions.trim().length}/{MAX_INSTRUCTIONS} characters.
+            Added automatically to every AI Review of this sales number’s pairs, after a run’s Additional instructions. {instructions.trim().length}/{MAX_INSTRUCTIONS} characters.
           </p>
         </fieldset>
         {filled && (
@@ -165,7 +168,7 @@ function PreferenceForm({ sales, company, busy, onSubmit }: {
             Clear all (use company setting)
           </Button>
         )}
-        {tried && tooLong && <p className="text-sm font-medium text-danger" role="alert">Keep the instructions to {MAX_INSTRUCTIONS} characters or fewer.</p>}
+        {tried && tooLong && <p className="text-sm font-medium text-danger" role="alert">Keep the custom prompt to {MAX_INSTRUCTIONS} characters or fewer.</p>}
         {tried && problem && <p className="text-sm font-medium text-danger" role="alert">Use a percentage from 0 to 100, or leave the field empty.</p>}
         {wider.length > 0 && company && (
           <Notice status="warning" title="Wider than the company setting">

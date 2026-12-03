@@ -8,8 +8,9 @@ alternatives the company accepts. ``Knowledge`` loads that data once per run pla
 Prompt review-v4 adds the tolerances: the company's Warm allowances (match_settings), or the AI Review preferences of a
 sales number on the company's Sales watchlist (xm.tracked_sales). The matching engine never reads those preferences.
 
-Prompt review-v6 adds the strict mode of a watchlist sales number (strict location, strict size, free-text instructions).
-It is off by default; a pair whose chosen sales has none of it gets exactly the review-v5 knowledge, prompt and cache key.
+Prompt review-v6 adds the strict mode of a watchlist sales number (strict location, strict size, a custom prompt). It is
+off by default; a pair whose chosen sales has none of it keeps the review-v5 cache key and no strict lines. For every pair
+the Tolerances line now says the "above" tolerance also caps sizes when the buyer states no maximum.
 """
 import re
 
@@ -36,7 +37,7 @@ PREFERENCE_FIELDS = ('price_up_pct', 'land_down_pct', 'land_up_pct', 'building_d
 # Strict mode of a watchlist sales number (prompt review-v6; xm.tracked_sales columns, default off / NULL).
 STRICT_FIELDS = ('strict_location', 'strict_size')
 INSTRUCTIONS_FIELD = 'review_instructions'
-MAX_INSTRUCTIONS = 2000
+MAX_INSTRUCTIONS = 4000
 _NEAR_AREA = re.compile(r'^Listing area (?P<area>.+?) is near (?P<source>.+?); exact cluster not confirmed')
 
 
@@ -235,8 +236,8 @@ def tolerance_text(tolerance):
     pct = lambda value: f'{float(value):g} %'
     return (f"Tolerances ({_TOLERANCE_SOURCE.get(tolerance.get('source'), 'company setting')}): "
             f"price up to {pct(tolerance['price_up_pct'])} above the budget ceiling (Hot from {pct(tolerance['hot_floor_pct'])} of the budget); "
-            f"land area down to {pct(tolerance['land_down_pct'])} below a stated minimum and up to {pct(tolerance['land_up_pct'])} above a stated maximum; "
-            f"building area down to {pct(tolerance['building_down_pct'])} below a stated minimum and up to {pct(tolerance['building_up_pct'])} above a stated maximum")
+            f"land area down to {pct(tolerance['land_down_pct'])} below a stated minimum and up to {pct(tolerance['land_up_pct'])} above a stated maximum, or above the stated size when there is no maximum; "
+            f"building area down to {pct(tolerance['building_down_pct'])} below a stated minimum and up to {pct(tolerance['building_up_pct'])} above a stated maximum, or above the stated size when there is no maximum")
 
 
 def knowledge_text(knowledge):
@@ -256,7 +257,7 @@ def knowledge_text(knowledge):
         if strict.get('strict_location'):
             lines.append(f'Strict location: yes ({source}): only the city/area the buyer named, no nearby alternatives')
         if strict.get('strict_size'):
-            lines.append(f'Strict size: yes ({source}): a single number is a target; larger than the tolerance is a reject too')
+            lines.append(f'Strict size: yes ({source}): a single number is a target; the tolerance applies below and above it')
     if knowledge['exclusions']:
         lines.append('Buyer excludes: ' + ', '.join(map(str, knowledge['exclusions'])))
     if knowledge['glossary']:

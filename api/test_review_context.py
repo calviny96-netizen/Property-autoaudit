@@ -1,5 +1,4 @@
 """COMPANY KNOWLEDGE of an AI Review pair: location table, distances, radius, glossary and tolerances (no database, no LLM)."""
-import hashlib
 import re
 import unittest
 
@@ -152,8 +151,6 @@ class StrictModeTests(unittest.TestCase):
     """Prompt review-v6: the strict mode of a watchlist sales number (strict location, strict size, instructions)."""
     BUYER_SALES, LISTING_SALES = '628165445606', '6282222222222'
     BUYER, LISTING = 'Cari tanah Sidoarjo LT 1000, budget 5 M', 'Dijual tanah Kota Batu LT 12.000, 4,5 M'
-    # sha256 of the review-v5 SYSTEM_PROMPT: pairs without strict mode must get exactly this text.
-    V5_PROMPT_SHA = '2f67b9522f430cf1aed14c6e0d5da477997de9b17d9411398c114a9198702b55'
 
     def item(self, facts, custom=''):
         return {'direction': 'buyer', 'buyer_text': self.BUYER, 'listing_text': self.LISTING, 'custom_prompt': custom,
@@ -181,7 +178,7 @@ class StrictModeTests(unittest.TestCase):
             self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
         lines = knowledge_text(strict).splitlines()
         self.assertIn("Strict location: yes (preference of the buyer's sales): only the city/area the buyer named, no nearby alternatives", lines)
-        self.assertIn("Strict size: yes (preference of the buyer's sales): a single number is a target; larger than the tolerance is a reject too", lines)
+        self.assertIn("Strict size: yes (preference of the buyer's sales): a single number is a target; the tolerance applies below and above it", lines)
         self.assertNotIn(self.BUYER_SALES, '\n'.join(lines))
         plain = knowledge().for_pair(self.BUYER, self.LISTING, [], {})
         self.assertNotIn('Strict', knowledge_text(plain))
@@ -194,12 +191,25 @@ class StrictModeTests(unittest.TestCase):
             hashes.add(ai_review.input_hash(self.BUYER, self.LISTING, tolerance_values(facts)))
         self.assertEqual(len(hashes), 5)
 
-    def test_system_prompt_without_strict_mode_is_the_review_v5_text(self):
-        self.assertEqual(hashlib.sha256(ai_review.SYSTEM_PROMPT.encode()).hexdigest(), self.V5_PROMPT_SHA)
+    def test_size_cap_without_a_maximum_for_every_pair(self):
+        # Owner decision (3 December 2026, all sales): without a stated maximum the "above" tolerance caps the size.
+        prompt = ai_review.SYSTEM_PROMPT
+        self.assertNotIn('is fine unless the buyer set a maximum', prompt)
+        for rule in ('when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance',
+                     'land up for LT, building up for LB; 15 % when no tolerance is given', '"LT 1000" or "min LT 1000" allows at most 1150 m2',
+                     'A listing larger than the cap is a reject', 'give the cap in the reasons', 'or above the size cap',
+                     'An approximate size ("± 1000 m"', 'by no more than the land or building tolerance'):
+            self.assertIn(rule, prompt)
+        text = knowledge_text(knowledge().for_pair(self.BUYER, self.LISTING, [], {}))
+        self.assertIn('land area down to 15 % below a stated minimum and up to 15 % above a stated maximum, or above the stated size when there is no maximum', text)
+
+    def test_system_prompt_without_strict_mode_has_no_sales_rules(self):
         plain = knowledge(preferences={self.BUYER_SALES: {'price_up_pct': 20.0}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
         for facts in (plain, None, {'buyer_places': []}):  # tolerances only, older runs without knowledge or tolerances
             self.assertEqual(ai_review.system_text(self.item(facts)), ai_review.SYSTEM_PROMPT)
         self.assertEqual(ai_review.messages_for(self.item(plain))[0]['content'], ai_review.SYSTEM_PROMPT)
+        for line in ('Sales strict mode', '- Strict location:', '- Strict size:', 'Custom AI Review prompt for this sales'):
+            self.assertNotIn(line, ai_review.system_text(self.item(plain, 'Cek SHM')))
         self.assertEqual(ai_review.system_text(self.item(plain, 'Cek SHM')), ai_review.SYSTEM_PROMPT + '\n\nAdditional review instructions:\nCek SHM')
 
     def test_system_prompt_with_strict_mode(self):
@@ -208,19 +218,24 @@ class StrictModeTests(unittest.TestCase):
         self.assertTrue(system.startswith(ai_review.SYSTEM_PROMPT + '\n\nSales strict mode.'))
         for rule in ('Kota Batu for a buyer who asked for Sidoarjo', 'never use "Need buyer approval" for the location',
                      '"bisa luar …", "atau dekat …", "tidak harus …"', '"LT 1000" allows 850 to 1150 m2',
-                     'A range a–b allows a minus the tolerance up to b plus the tolerance', 'up to X plus 50 %',
-                     'LT 12.000 for a buyer who asked for LT 1000 is a reject'):
+                     'A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance',
+                     '"min X" allows X minus the "below" tolerance up to X plus the "above" tolerance'):
             self.assertIn(rule, system)
-        # Order: rules, then the sales instructions, then the run's additional instructions.
-        self.assertLess(system.index('- Strict size:'), system.index('Sales instructions:\nJangan tawarkan luar Sidoarjo'))
-        self.assertLess(system.index('Sales instructions:'), system.index('Additional review instructions:\nCek SHM'))
+        self.assertNotIn('50 %', system)
+        # Order: strict rules, the run's additional instructions, then the custom prompt of this sales.
+        self.assertLess(system.index('- Strict size:'), system.index('Additional review instructions:\nCek SHM'))
+        self.assertLess(system.index('Additional review instructions:'), system.index('Custom AI Review prompt for this sales:\nJangan tawarkan luar Sidoarjo'))
+        self.assertTrue(system.endswith('Jangan tawarkan luar Sidoarjo'))
         size_only = knowledge(preferences={self.BUYER_SALES: {'strict_size': True}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
         text = ai_review.system_text(self.item(size_only))
         self.assertIn('- Strict size:', text)
         self.assertNotIn('- Strict location:', text)
-        self.assertNotIn('Sales instructions:', text)
+        self.assertNotIn('Custom AI Review prompt', text)
         notes = knowledge(preferences={self.BUYER_SALES: {'review_instructions': 'Exact only'}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
-        self.assertEqual(ai_review.system_text(self.item(notes)), ai_review.SYSTEM_PROMPT + '\n\nSales instructions:\nExact only')
+        self.assertEqual(ai_review.system_text(self.item(notes)), ai_review.SYSTEM_PROMPT + '\n\nCustom AI Review prompt for this sales:\nExact only')
+        long_prompt = 'x' * 4000
+        custom = knowledge(preferences={self.BUYER_SALES: {'review_instructions': long_prompt}}).for_pair(self.BUYER, self.LISTING, [], {}, [self.BUYER_SALES], [])
+        self.assertTrue(ai_review.system_text(self.item(custom)).endswith(long_prompt))
 
 
 if __name__ == '__main__':

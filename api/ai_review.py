@@ -51,7 +51,9 @@ router = APIRouter(prefix='/ai')
 # (exclusions), use in point 2, unit-less prices in point 5, and a reason that admits a failure must end in "reject".
 # review-v6: per-sales strict mode (Sales watchlist → Edit preference). A sales number that needs exact matches gets the
 # strict location / strict size rules and its own instructions appended to the system prompt of its pairs only (the buyer's
-# sales first, as for the tolerances); they are part of the cache key. Pairs without strict mode get the review-v5 text.
+# sales first, as for the tolerances); they are part of the cache key. The sales number's custom prompt follows the run's
+# additional instructions. For every pair, point 6 now caps sizes when the buyer states no maximum: the largest size the
+# buyer named plus the "above" tolerance (owner decision 3 December 2026: "LT 1000" must never get LT 12.000).
 PROMPT_VERSION = 'review-v6'
 DECISION_PROMPT_VERSION = 'jev-d2'
 EXTERNAL_MODEL = 'external'
@@ -349,7 +351,7 @@ Check in this order (a clear failure on an earlier point is enough to reject):
 4. Area, at the level the buyer named it: a city or regency (Surabaya, Sidoarjo, Gresik, Malang, Kota Batu, Tangerang …), a region (Surabaya Barat / Timur / Utara / Selatan / Pusat), a district or street area, or a cluster / development (for example Citraland, Pakuwon City, Graha Family). A listing in another city or regency than the one the buyer named is a reject, never a "Need buyer approval" alternative. When the buyer names no area at all, any area fits: the area is not a failure. A cluster inside the named region or development fits. "only / hanya / saja / harus" makes the area strict. "❌", "jangan", "tidak mau", "no", "kecuali", "selain" mark exclusions: a listing in an excluded area is a reject. COMPANY KNOWLEDGE comes from the company's own location table: trust its places, developments and distances over your own guesses. A nearby alternative (another cluster within the company radius, as COMPANY KNOWLEDGE states) fits when the buyer does not insist on the location and did not exclude it: judge the other points normally, give the distance in the reasons, and add the issue "Need buyer approval: lokasi alternatif <km> km dari <buyer's cluster>". When the buyer names a region and then areas inside it ("Sby Timur: Klampis, Manyar, dll", "Surabaya Barat Darmo Permai, Wiyung"), those areas are preferences: a listing elsewhere in the same region fits, with the issue "Need buyer approval: lokasi <listing area> di luar area yang disebut buyer", unless the buyer insists on the location or excluded it. When the buyer asked only for a specific cluster or development (no region), another cluster that COMPANY KNOWLEDGE does not call nearby does not fit; when the buyer insists on the location, no other cluster fits. When the listing names only a wider area that contains the buyer's street or cluster (listing "Rungkut", buyer "Rungkut Asri Timur"; listing "Pakuwon City", buyer a Pakuwon City cluster), recommend and add an issue to confirm the address. When the listing text itself names the buyer's area ("Suri Mulia, Margomulyo"), the listing is in that area. Obvious misspellings of one place or tower are the same name (Orcad = Orchard, Graha Famili = Graha Family, Darmahusada = Dharmahusada). Being only near a landmark ("dekat X") is not being in X.
 5. Price and budget. "M" / "milyar" / "miliar" = billion rupiah, "jt" / "juta" = million, "rb" = thousand. "1M-an" means about 0.9 to 1.49 billion (likewise "2M-an" about 1.9 to 2.49 billion). "max / maks / under" is a ceiling. The Tolerances line in COMPANY KNOWLEDGE gives the Hot band and how far over the budget is still within reach (15 % when no tolerance is given). A price above the buyer's ceiling by no more than the price tolerance is still within reach: recommend with the issue "Harga <n>% di atas budget, perlu nego". Further above the budget than the price tolerance is a reject. Below the budget is fine; the lower end of a budget range is not a minimum. When the buyer gives no budget ("mengikuti", "menyesuaikan", "bebas", "wajar", or none), the price does not block the pair. A price per m2 (/m2, per meter) must be multiplied by the land area before comparing. For rent compare like with like: per year (/th, /thn, per tahun) versus per month (/bln, per bulan); one year = 12 months. "Nego" does not change the asking price.
    A price written without a unit, such as "DM (7,5) for price", "Harga : DM (575)", "Harga 3,5" or "Sewa 30", still has an amount: read the unit from the listing around it (sale or rent, unit type, LT and LB) and pick the reading that gives a believable Surabaya price, then compare it with the budget like any other price. For a sale, a small number (under about 100, often with a decimal) is miliar and a number in the hundreds is juta: "DM (7,5)" on land of thousands of m2 is Rp 7,5 M, "DM (5,5)" for a building is Rp 5,5 M, "DM (575)" for a house is Rp 575 jt. For a rent without "/bln", the amount is per year in juta: "DM (30)" is Rp 30 jt per year, "DM (150)" is Rp 150 jt per year, "DM (425)" is Rp 425 jt per year; a small decimal number for a large building or land of thousands of m2 is miliar per year ("DM (1,6)" for a 1.600 m2 building is Rp 1,6 M per year). State your reading in the reasons ("DM (7,5) = Rp 7,5 M"). A price over the budget by more than the price tolerance is a reject even when it was written as DM. Only "DM", "hubungi" or "nego" with no number at all is an unknown price.
-6. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. A listing larger than the size the buyer asked for is fine unless the buyer set a maximum (max / maks); above a maximum the same tolerance applies. An approximate size ("± 1000 m", "-/+ 1 ha", "1000 an", "sekitar 500") is the size the buyer needs: far smaller (a 171 m2 house for "± 1000 m") is a reject. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
+6. Sizes. LT = land area (luas tanah), LB = building area (luas bangunan), in m2. Dimensions like 10x20 mean 200 m2. A listing smaller than a minimum the buyer stated, by no more than the land or building tolerance in COMPANY KNOWLEDGE (10 % when no tolerance is given; LT 180 for "min 200" is 10 % smaller), is within reach: recommend with an issue, unless the buyer marked that minimum as strict ("di bawah ini tidak mau", "wajib", "harus"). A listing smaller than that is a reject. Larger sizes have a cap too: with a maximum (max / maks) the cap is that maximum plus the land or building "above" tolerance; when the buyer states no maximum, the cap is the largest size the buyer named (a single number or a minimum) plus that "above" tolerance from the Tolerances line in COMPANY KNOWLEDGE (land up for LT, building up for LB; 15 % when no tolerance is given). With 15 %, "LT 1000" or "min LT 1000" allows at most 1150 m2. A listing larger than the cap is a reject (LT 12.000 for "LT 1000"); give the cap in the reasons ("LT 1.500 di atas batas 1.150 m2"). An approximate size ("± 1000 m", "-/+ 1 ha", "1000 an", "sekitar 500") is the size the buyer needs: far smaller (a 171 m2 house for "± 1000 m") is a reject. KT 3+1 means 3 bedrooms plus 1 maid's room (kamar pembantu / ART).
 7. Legal status. SHM (freehold) is not Surat Ijo (Surabaya municipal land lease). SHMRS / strata title for apartments. PPJB is a sale agreement, not a certificate. KPR / KPA (mortgage) needs a bankable title (SHM, HGB or SHMRS), not Surat Ijo, Petok D or PPJB only.
 8. Other requirements the buyer states: apartment tower letter (Tower A is not Tower B), floor level (lantai rendah / tinggi), furnishing (kosongan / unfurnished versus furnished / full furnish / semi furnish), building condition ("hitung tanah", rumah tua, hancur = land value only; baru, gress, siap huni, minimalis = good condition), lease length (for example minimal 2 tahun), facing (hadap timur / utara / selatan / barat), bedrooms (KT), bathrooms (KM), carport, road width. Furnishing, building condition, lease length and payment period (bulanan versus tahunan, 1 year versus minimum 2 years) can usually be arranged: a difference goes in issues, not a reject, unless the buyer insists on it (wajib, harus, hanya, tidak mau) and the listing clearly says the opposite. Facing, apartment tower and a minimum bedroom count are hard requirements when the listing clearly contradicts them.
 9. One WhatsApp bubble may contain several properties or requests. Judge only the part you are given and ignore the others.
@@ -357,7 +359,7 @@ Check in this order (a clear failure on an earlier point is enough to reject):
 
 Decisions:
 - "recommend": purpose, unit type, use and area fit (a nearby alternative from COMPANY KNOWLEDGE or another area in the buyer's region counts, with its "Need buyer approval" issue), price and sizes are within reach, nothing the buyer refused is shown, and nothing the buyer insisted on is clearly contradicted. Put every check an agent must still make in issues.
-- "reject": at least one hard requirement is clearly contradicted by the texts (purpose, unit type or a use the listing cannot serve, something the buyer refused, area outside or excluded, another city, price over the budget by more than the price tolerance, a size below the buyer's minimum by more than the size tolerance, a required legal status, tower or unit type, or something else the buyer insisted on). If one of your own reasons says such a requirement fails, the decision is "reject": never recommend with an issue that admits the listing breaks what the buyer insisted on or refused. Likewise, when no reason names a failed requirement, the decision is not "reject".
+- "reject": at least one hard requirement is clearly contradicted by the texts (purpose, unit type or a use the listing cannot serve, something the buyer refused, area outside or excluded, another city, price over the budget by more than the price tolerance, a size below the buyer's minimum by more than the size tolerance or above the size cap, a required legal status, tower or unit type, or something else the buyer insisted on). If one of your own reasons says such a requirement fails, the decision is "reject": never recommend with an issue that admits the listing breaks what the buyer insisted on or refused. Likewise, when no reason names a failed requirement, the decision is not "reject".
 - "unsure": only when purpose, unit type or area cannot be judged from the texts (for example the listing does not say where it is). A requirement the listing does not mention (floors, certificate, condition, furnishing, bedrooms, road width, flooding, facing, golf view, a price shown only as "DM" or "hubungi" with no number) is not a reason for "unsure" or "reject", even when the buyer insists on it: recommend and put the check in issues. Silence in the listing is not a contradiction, but what the listing's own name, address or description shows (point 3) is not silence.
 "confidence" is your probability (0 to 1) that the decision is right.
 
@@ -372,18 +374,23 @@ Never invent facts that are not in the texts."""
 # COMPANY KNOWLEDGE block then carries the matching "Strict location: yes" / "Strict size: yes" lines.
 STRICT_HEADER = """Sales strict mode. The COMPANY KNOWLEDGE block says the sales person of this pair needs exact matches. The rules below apply only to the lines COMPANY KNOWLEDGE shows ("Strict location: yes", "Strict size: yes"); where they disagree with points 4 and 6 or with the "recommend" decision, these rules win:"""
 STRICT_LOCATION_RULE = """- Strict location: the listing must be in the city or regency the buyer named, and also in the district, area or cluster when the buyer named one. A listing in another city or regency (Kota Batu for a buyer who asked for Sidoarjo), in another district, or in another cluster is a reject. There are no nearby alternatives: a cluster within the company radius or another area in the same region does not fit, and never use "Need buyer approval" for the location. Areas the buyer explicitly allows still fit ("bisa luar …", "atau dekat …", "tidak harus …"). When the buyer names no area at all, the area is not a failure. When the listing names only a wider area that contains the buyer's area, recommend with an issue to confirm the address."""
-STRICT_SIZE_RULE = """- Strict size: use the land and building tolerances of the Tolerances line in both directions. A single number ("LT 1000", "LB 300", "± 1000 m", "1000 an") is a target: the listing must lie between the target minus the tolerance and the target plus the tolerance (with 15 %, "LT 1000" allows 850 to 1150 m2). A range a–b allows a minus the tolerance up to b plus the tolerance. "min X" with a single number allows X minus the tolerance up to X plus 50 %. A listing outside these limits is a reject, larger as well as smaller: LT 12.000 for a buyer who asked for LT 1000 is a reject. A size the listing does not state stays an issue."""
+STRICT_SIZE_RULE = """- Strict size: a single number ("LT 1000", "LB 300", "± 1000 m", "1000 an") is a target, so the land or building tolerances of the Tolerances line apply below it as well as above it, even when the buyer did not write "min": the listing must lie between the target minus the "below" tolerance and the target plus the "above" tolerance (with 15 %, "LT 1000" allows 850 to 1150 m2). "min X" allows X minus the "below" tolerance up to X plus the "above" tolerance. A range a–b allows a minus the "below" tolerance up to b plus the "above" tolerance. A listing outside these limits is a reject, and a minimum is never relaxed further because the buyer did not mark it strict. Give the limits in the reasons. A size the listing does not state stays an issue."""
 
 
 def strict_rules(knowledge):
     """The strict-mode text appended to the system prompt for one pair, or '' when its chosen sales has no strict mode
-    (then the system prompt stays exactly the review-v5 text)."""
+    (then the pair gets the standard system prompt)."""
     strict = strict_mode(knowledge)
     rules = ([STRICT_LOCATION_RULE] if strict.get('strict_location') else []) + ([STRICT_SIZE_RULE] if strict.get('strict_size') else [])
     parts = ['\n'.join([STRICT_HEADER, *rules])] if rules else []
-    if strict.get('review_instructions'):
-        parts.append('Sales instructions:\n' + strict['review_instructions'])
     return '\n\n'.join(parts)
+
+
+def sales_prompt(knowledge):
+    """The custom AI Review prompt of the pair's chosen sales number ('' when none), appended after the run's own
+    additional instructions."""
+    text = strict_mode(knowledge).get('review_instructions')
+    return 'Custom AI Review prompt for this sales:\n' + text if text else ''
 
 
 HINT_FIELDS = ('transaction_type', 'categories', 'locations', 'strict_locations', 'exclusions', 'land_area_min', 'land_area_max',
@@ -439,13 +446,16 @@ def user_message(item):
 
 
 def system_text(item):
-    """The system prompt of one pair: the run's system prompt, the pair's sales strict mode (review-v6), then the run's
-    additional instructions."""
+    """The system prompt of one pair: the run's system prompt, the pair's sales strict mode (review-v6), the run's
+    additional instructions, then the custom prompt of the pair's sales number."""
+    knowledge = (item.get('hints') or {}).get('knowledge')
     system = item.get('system_prompt', SYSTEM_PROMPT)
-    if rules := strict_rules((item.get('hints') or {}).get('knowledge')):
+    if rules := strict_rules(knowledge):
         system += '\n\n' + rules
     if item.get('custom_prompt'):
         system += '\n\nAdditional review instructions:\n' + item['custom_prompt']
+    if custom := sales_prompt(knowledge):
+        system += '\n\n' + custom
     return system
 
 
@@ -956,7 +966,7 @@ def plan_steps(conn, scope):
     if decision:  # no text output: input tokens only
         tokens_in, tokens_out = sum(decision_tokens(item) for item in calls), 0
     else:
-        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')))
+        tokens_in = sum(SYSTEM_TOKENS + approx_tokens(item.get('custom_prompt', '')) + approx_tokens(strict_rules(item['hints'].get('knowledge')) + sales_prompt(item['hints'].get('knowledge')))
                         + approx_tokens(user_message(item)) for item in calls)
         tokens_out = OUTPUT_TOKENS_GUESS * len(calls)
     info = model_info(scope.model, conn)
