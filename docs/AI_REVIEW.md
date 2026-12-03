@@ -176,5 +176,16 @@ Regression coverage: `test_jev_review.py` (model list, streamed start, prompt), 
 A company glossary place that only repeats its own name ("kapas krampung" = "kapas krampung") used to be dropped from
 COMPANY KNOWLEDGE. It is now sent when it has a parent area: `"dr. soetomo" = dr. soetomo (location, inside surabaya
 pusat)`. Entries without a parent that only repeat the word are still left out (`prompt_glossary` in review_context.py).
-Built-in places (the parser's Surabaya hierarchy, e.g. Siwalankerto inside Wonocolo) are not sent yet.
+Built-in places are sent as the area tree below.
+
+### Area tree in COMPANY KNOWLEDGE (3 December 2026, review-v7 only)
+
+The parser's built-in Surabaya areas (Tunjungan, Darmo, Kertajaya, Manyar, Rungkut, Jemursari, Siwalankerto…) plus the
+company's own places were known to the engine but never reached the AI. `Knowledge.area_facts` now reads up to 4 places
+per side with `Places.recognize` and sends their chain, e.g. `- buyer: jemur andayani → kecamatan wonocolo → surabaya
+selatan → surabaya`, and, when both sides lie in known Surabaya kecamatan, one line: same / neighbouring (bordering, not a
+distance) / different kecamatan that do not border each other. Names the built-in tree finds too generic for free text
+(e.g. "merr") count only when the company adds them in Words & places. A located glossary term already shown in the tree
+is not repeated. `XM_AI_REVIEW_PROMPT=review-v5` sends no area tree (the v5 knowledge stays the same).
+Regression: `test_review_context.KnowledgeTests.test_area_tree_of_a_pair`.
 Regression: `test_review_context.KnowledgeTests.test_located_places_reach_the_prompt`.

@@ -15,13 +15,17 @@ the Tolerances line now says the "above" tolerance also caps sizes when the buye
 import os
 import re
 
+from location_data import SURABAYA_KECAMATAN, SURABAYA_KECAMATAN_NEIGHBORS
 from location_index import key, load_index
+from locations import ROOT_PLACES, SURABAYA_REGIONS, Places, default_places, normalize_place
+from locations import glossary_entries as place_entries
 from matching_rules import hot_price_floor, location_radius, tolerances
 from reindex import glossary_entries
 from tenant import workspace_id
 
 MAX_PLACES = 3
 MAX_GLOSSARY = 12
+MAX_AREAS = 4
 # Abbreviations the system prompt already explains; repeating them per pair only costs tokens.
 PROMPT_TERMS = frozenset({'lt', 'lb', 'kt', 'km', 'shm', 'shgb', 'hgb', 'shmrs', 'kpr', 'kpa', 'ppjb', 'imb', 'pbb', 'nego', 'dinego',
                           'furnish', 'furnished', 'fs', 'fr', 'br', 'jt', 'rb'})
@@ -139,7 +143,11 @@ class Knowledge:
         self.company_tolerances = company_tolerances(settings)
         self.hot_floor = hot_price_floor(settings)
         self.preferences = sales_preferences(conn, company, strict=prompt_choice() != 'review-v5')
-        self.glossary = prompt_glossary(glossary_entries(conn))
+        entries = glossary_entries(conn)
+        self.glossary = prompt_glossary(entries)
+        located = place_entries(entries)
+        # The built-in Surabaya area tree with the company's own places, as the parser reads them.
+        self.area_tree = Places(located) if any(e['kind'] == 'location' for e in located) else default_places()
         names = sorted(self.glossary, key=len, reverse=True)
         self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(t) for t in names) + r')(?!\w)') if names else None
 
@@ -203,6 +211,35 @@ class Knowledge:
         found.sort(key=lambda item: not item['meaning'].endswith(('(location)', '(cluster)', '(development or area)')) and ', inside' not in item['meaning'])
         return found[:MAX_GLOSSARY]
 
+    def areas(self, text, listing=False):
+        """Places of the area tree a text names, with the areas holding them: [{'place', 'chain', 'kecamatan'}]."""
+        tree, out = getattr(self, 'area_tree', None), []
+        if tree is None:
+            return out
+        for place in tree.recognize(normalize_place(text)):
+            if place in SURABAYA_REGIONS or place in ROOT_PLACES:
+                continue
+            chain = list(tree.ancestors(place))
+            if not chain:
+                continue
+            out.append({'place': place, 'chain': chain, 'kecamatan': tree.kecamatan(place)})
+        return out[:MAX_AREAS]
+
+    def area_facts(self, buyer_text, listing_text):
+        """{'buyer', 'listing', 'district'} from the area tree; district compares the Surabaya kecamatan of both sides."""
+        buyer, listing = self.areas(buyer_text), self.areas(listing_text, listing=True)
+        own = {item['kecamatan'] for item in listing}
+        wanted = {item['kecamatan'] for item in buyer}
+        district = None
+        if buyer and listing and None not in own and None not in wanted:
+            if own & wanted:
+                district = 'same kecamatan'
+            elif any(k in SURABAYA_KECAMATAN_NEIGHBORS.get(w, ()) for k in own for w in wanted):
+                district = 'neighbouring kecamatan (bordering districts; this is not a distance)'
+            else:
+                district = 'different kecamatan that do not border each other'
+        return {'buyer': buyer, 'listing': listing, 'district': district}
+
     def tolerance_for(self, buyer_phones=(), listing_phones=()):
         """The pair's tolerances: the preferences of the buyer's sales number when it has any, else those of the listing's
         sales number, else the company's. A preference that is not set takes the company value. The strict mode
@@ -229,11 +266,16 @@ class Knowledge:
         legacy = prompt_choice() == 'review-v5'
         if legacy:  # rollback: the review-v5 knowledge, prompt and cache key
             tolerance = {field: value for field, value in tolerance.items() if field not in (*STRICT_FIELDS, INSTRUCTIONS_FIELD)}
+        glossary = self.terms(buyer_text, listing_text)
+        areas = None if legacy else self.area_facts(buyer_text, listing_text)
+        if areas:  # a place the area tree already shows is not repeated as a local term
+            shown = {item['place'] for side in ('buyer', 'listing') for item in areas[side]}
+            glossary = [item for item in glossary if not (', inside' in item['meaning'] and normalize_place(item['term']) in shown)]
         return {'buyer_places': self.places(buyer_text), 'listing_places': self.places(listing_text, listing=True),
                 'relation': relation, 'relation_kind': kind, 'distance_km': distance, 'radius_km': self.radius,
                 'buyer_strict': bool(buyer_hints.get('location_strict') or strict), 'strict_places': strict,
-                'exclusions': list(buyer_hints.get('exclusions') or []), 'glossary': self.terms(buyer_text, listing_text),
-                'tolerances': tolerance, **({} if legacy else {'size_cap': True})}
+                'exclusions': list(buyer_hints.get('exclusions') or []), 'glossary': glossary,
+                'tolerances': tolerance, **({} if legacy else {'size_cap': True, 'areas': areas})}
 
 
 def tolerance_values(knowledge):
@@ -285,6 +327,15 @@ def knowledge_text(knowledge):
             lines.append(f'Strict size: yes ({source}): a single number is a target; the tolerance applies below and above it')
     if knowledge['exclusions']:
         lines.append('Buyer excludes: ' + ', '.join(map(str, knowledge['exclusions'])))
+    areas = knowledge.get('areas') or {}
+    if areas.get('buyer') or areas.get('listing'):
+        lines.append('Area tree (company places and the built-in Surabaya areas; "a → b" means a lies inside b):')
+        for side in ('buyer', 'listing'):
+            for item in areas.get(side) or []:
+                chain = ' → '.join(f'kecamatan {p}' if p in SURABAYA_KECAMATAN else p for p in item['chain'])
+                lines.append(f"- {side}: {item['place']} → {chain}")
+        if areas.get('district'):
+            lines.append(f"- buyer and listing: {areas['district']}")
     if knowledge['glossary']:
         lines.append('Local terms in these texts:')
         lines += [f"- \"{item['term']}\" = {item['meaning']}" for item in knowledge['glossary']]

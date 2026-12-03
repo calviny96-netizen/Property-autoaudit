@@ -68,6 +68,24 @@ class KnowledgeTests(unittest.TestCase):
         terms = {entry['term']: entry['meaning'] for entry in item.for_pair('Cari rumah Kapas Krampung', 'Dijual rumah Royal City', [], {})['glossary']}
         self.assertEqual(terms['kapas krampung'], 'kapas krampung (location, inside surabaya timur)')
 
+    def test_area_tree_of_a_pair(self):
+        from locations import Places
+        item = knowledge()
+        # "merr" is too generic for free text in the built-in tree; the company's own place entry makes it a place.
+        item.area_tree = Places([{'term': 'merr', 'canonical': 'merr', 'kind': 'location', 'parent': 'surabaya timur'}])
+        far = item.for_pair('Cari rumah dekat MERR', 'Dijual rumah Kapas Krampung', [], {})['areas']
+        self.assertEqual(far['buyer'][0]['place'], 'merr')
+        self.assertEqual(far['buyer'][0]['chain'][0], 'surabaya timur')
+        self.assertEqual(far['listing'][0]['kecamatan'], 'tambaksari')
+        self.assertIsNone(far['district'])  # MERR (a road) lies in no kecamatan: no district verdict
+        apart = item.for_pair('Cari rumah Jemur Andayani', 'Dijual rumah Kapas Krampung', [], {})
+        self.assertEqual(apart['areas']['district'], 'different kecamatan that do not border each other')
+        text = knowledge_text(apart)
+        self.assertIn('- buyer: jemur andayani → kecamatan wonocolo → surabaya selatan → surabaya', text)
+        self.assertIn('- buyer and listing: different kecamatan that do not border each other', text)
+        with patch.dict(os.environ, {'XM_AI_REVIEW_PROMPT': 'review-v5'}):
+            self.assertNotIn('areas', item.for_pair('Cari rumah Jemur Andayani', 'Dijual rumah Kapas Krampung', [], {}))
+
     def test_neighbours_from_the_table_when_the_engine_gives_no_location(self):
         item = knowledge()
         near = item.for_pair('Cari rumah Aang Home', 'Dijual rumah Pajajaran Cluster', [], {})
