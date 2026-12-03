@@ -14,7 +14,14 @@ from parser import normalize_phone
 router = APIRouter(prefix='/matching-tracker')
 
 
-def population(direction, phone='', include_archived=False):
+def phone_list(phone):
+    """The sales numbers of the ``phone`` filter: one number, or several separated by commas (the Sales watchlist
+    checkboxes). An empty list means every number on the watchlist."""
+    return list(dict.fromkeys(filter(None, (normalize_phone(part) for part in (phone or '').split(',') if part.strip()))))
+
+
+def population(direction, phones=(), include_archived=False):
+    phones = list(phones)
     kind = 'property_listing' if direction == 'property' else 'buyer_request'
     return '''WITH inventory AS MATERIALIZED (
       SELECT t.phone,t.label,e.entity_id,e.public_id,e.status AS entity_status,
@@ -24,8 +31,8 @@ def population(direction, phone='', include_archived=False):
         AND d.contact_phones @> ARRAY[t.phone]
       JOIN xm.entities e ON e.entity_id=d.entity_id AND e.company_id=t.company_id
       WHERE t.company_id=current_setting('xm.workspace_id') AND (%s OR e.status<>'deleted')
-        AND (%s='' OR t.phone=%s)
-      GROUP BY t.phone,t.label,e.entity_id,e.public_id,e.status)''', [include_archived, kind, include_archived, phone, phone]
+        AND (cardinality(%s::text[])=0 OR t.phone=ANY(%s::text[]))
+      GROUP BY t.phone,t.label,e.entity_id,e.public_id,e.status)''', [include_archived, kind, include_archived, phones, phones]
 
 
 def event_filter(date_from, date_to):
@@ -55,8 +62,8 @@ def sales():
 
 @router.get('')
 def overview(direction: Literal['property', 'buyer'] = 'property', date_from: str = '', date_to: str = '', phone: str = '', include_archived: bool = False):
-    phone = normalize_phone(phone) if phone else ''
-    cte, args = population(direction, phone, include_archived)
+    phones = phone_list(phone)
+    cte, args = population(direction, phones, include_archived)
     column = 'listing_entity' if direction == 'property' else 'buyer_entity'
     period, dates = event_filter(date_from, date_to)
     cte += f''', events AS MATERIALIZED (
@@ -71,8 +78,8 @@ def overview(direction: Literal['property', 'buyer'] = 'property', date_from: st
             count(DISTINCT ev.id) AS pairs,max(ev.found_at) AS last_match_at
           FROM xm.tracked_sales t LEFT JOIN inventory i ON i.phone=t.phone
           LEFT JOIN events ev ON ev.{column}=i.entity_id
-          WHERE t.company_id=current_setting('xm.workspace_id') AND (%s='' OR t.phone=%s)
-          GROUP BY t.phone,t.label ORDER BY count(DISTINCT ev.id) DESC,label NULLS LAST,t.phone''', args + dates + [phone, phone]).fetchall()
+          WHERE t.company_id=current_setting('xm.workspace_id') AND (cardinality(%s::text[])=0 OR t.phone=ANY(%s::text[]))
+          GROUP BY t.phone,t.label ORDER BY count(DISTINCT ev.id) DESC,label NULLS LAST,t.phone''', args + dates + [phones, phones]).fetchall()
         totals = conn.execute(cte + f'''
           SELECT count(DISTINCT i.entity_id) AS total,
             count(DISTINCT i.entity_id) FILTER (WHERE ev.id IS NOT NULL) AS matched,
@@ -91,7 +98,7 @@ def overview(direction: Literal['property', 'buyer'] = 'property', date_from: st
 @router.get('/entities')
 def entities(direction: Literal['property', 'buyer'] = 'property', phone: str = '', date_from: str = '', date_to: str = '',
              limit: int = 50, offset: int = 0, include_archived: bool = False):
-    cte, args = population(direction, normalize_phone(phone) if phone else '', include_archived)
+    cte, args = population(direction, phone_list(phone), include_archived)
     column = 'listing_entity' if direction == 'property' else 'buyer_entity'
     period, dates = event_filter(date_from, date_to)
     limit = min(100, max(1, limit))

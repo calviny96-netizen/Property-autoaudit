@@ -2,7 +2,7 @@
 
 import { useMemo, useRef, useState } from 'react';
 import { Button, Input, Label, ListBox, SearchField, Select, TextField, toast } from '@heroui/react';
-import { Bot, Calculator, KeyRound, Play, UsersRound } from 'lucide-react';
+import { Bot, Calculator, History, KeyRound, Play, UsersRound } from 'lucide-react';
 import {
   Collapsible, EmptyState, ErrorNotice, FilterGroup, Notice, Panel, Segmented, StatusBadge, StatusFilter,
 } from '@/components/app/primitives';
@@ -79,6 +79,8 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
   const [maxPairs, setMaxPairs] = useState('100');
   // null = every sender / sales contact; a set = only these raw group keys.
   const [picked, setPicked] = useState<Set<string> | null>(null);
+  // "Ignore Memory Matching": off by default, so pairs that earlier reviews already checked are skipped as before.
+  const [ignoreReviewed, setIgnoreReviewed] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
 
@@ -103,7 +105,8 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
     buyer_date_from: periods.buyer_date_from, buyer_date_to: periods.buyer_date_to,
     listing_date_from: periods.listing_date_from, listing_date_to: periods.listing_date_to,
     ...(groupKeys ? { group_keys: groupKeys } : {}),
-  }), [customPrompt, model, keyId, technical, directions, statuses, limit, limitOk, periods, groupKeys]);
+    ...(ignoreReviewed ? { ignore_reviewed: true } : {}),
+  }), [customPrompt, model, keyId, technical, directions, statuses, limit, limitOk, periods, groupKeys, ignoreReviewed]);
   const workspaceFetch = useWorkspaceFetch();
   const fingerprint = JSON.stringify(scope);
   const [progress, setProgress] = useState(0);
@@ -204,9 +207,11 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
 
         <PeoplePicker open={peopleOpen} onOpen={setPeopleOpen} groups={groups} loading={plan.loading} error={plan.error} onRetry={plan.reload} unit={unit} picked={picked} onPick={setPicked} />
 
+        <IgnoreMemory checked={ignoreReviewed} onChange={setIgnoreReviewed} />
+
         {noPeople && <Notice status="warning">Select at least one {unit[0]}, or select all.</Notice>}
         {estimating && <Progress label="Counting the pairs…" progress={progress} />}
-        {shown && !estimating && <EstimateBox estimate={data} error={shown.error} onRetry={() => void estimateCost()} unit={unit} />}
+        {shown && !estimating && <EstimateBox estimate={data} error={shown.error} onRetry={() => void estimateCost()} unit={unit} ignoreReviewed={ignoreReviewed} />}
         {starting && <Progress label={progress >= 95 ? 'Starting the review…' : 'Finding the pairs to review…'} progress={progress} />}
 
         <ErrorNotice message={startError} title="The review did not start" />
@@ -219,6 +224,24 @@ export function NewReview({ models, modelsError, modelsLoading, reloadModels, ke
         </div>
       </div>
     </Panel>
+  );
+}
+
+/** "Ignore Memory Matching": pairs that earlier reviews already checked are normally skipped. Ticked, they are reviewed
+ *  again in a new run (for example after a prompt change), so their AI-approved pairs can be exported again. */
+function IgnoreMemory({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className={cn('grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-1 rounded-2xl border p-4 text-sm',
+      checked ? 'border-accent/40 bg-accent-soft/35' : 'border-border bg-surface hover:bg-surface-secondary/70')}>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)}
+        className="row-span-2 mt-0.5 size-5 shrink-0 cursor-pointer accent-[var(--accent)]" />
+      <span className="flex items-center gap-2 font-semibold text-foreground"><History className="size-4 text-muted" aria-hidden="true" />Ignore Memory Matching</span>
+      <span className="text-muted">
+        {checked
+          ? 'Pairs that earlier reviews already checked are reviewed again, so you can export them again. Answers with the same model and prompt are reused at no cost; pairs checked with an older prompt are read again.'
+          : 'Off: pairs that earlier reviews already checked are skipped. Tick to review them again and export again.'}
+      </span>
+    </label>
   );
 }
 
@@ -251,7 +274,7 @@ function PeoplePicker({ open, onOpen, groups, loading, error, onRetry, unit, pic
               <p className="text-caption text-muted">The same people list as “Export both directions”.</p>
               <div className="flex gap-1">
                 <Button size="sm" variant="tertiary" isDisabled={!picked} onPress={() => onPick(null)}>Select all</Button>
-                <Button size="sm" variant="tertiary" isDisabled={count === 0} onPress={() => onPick(new Set())}>Clear</Button>
+                <Button size="sm" variant="tertiary" isDisabled={count === 0} onPress={() => onPick(new Set())}>Unselect all</Button>
               </div>
             </div>
             {groups.length > 6 && (
@@ -314,12 +337,12 @@ function Progress({ label, progress }: { label: string; progress: number }) {
 }
 
 /** The super admin's cost estimate for the form as it is. */
-function EstimateBox({ estimate, error, onRetry, unit }: { estimate?: JevEstimate; error: string; onRetry: () => void; unit: [string, string] }) {
+function EstimateBox({ estimate, error, onRetry, unit, ignoreReviewed }: { estimate?: JevEstimate; error: string; onRetry: () => void; unit: [string, string]; ignoreReviewed: boolean }) {
   const { usd } = useUsdPricing();
   if (error) return <ErrorNotice message={error} onRetry={onRetry} title="The estimate could not be made" />;
   if (!estimate) return null;
   if (!estimate.pairs) {
-    return <EmptyState compact title="No pairs to review" description={`Widen the posting dates, choose more statuses or more ${unit[1]}.`} />;
+    return <EmptyState compact title="No pairs to review" description={`Widen the posting dates, choose more statuses or more ${unit[1]}.${ignoreReviewed ? '' : ' Pairs that earlier reviews already checked are skipped: tick “Ignore Memory Matching” to review them again.'}`} />;
   }
   return (
     <section aria-label="Estimate" className="space-y-3 rounded-2xl bg-surface-secondary p-4">

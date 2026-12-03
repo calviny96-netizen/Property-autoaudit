@@ -16,13 +16,20 @@ from access import allowed, permissions
 import ai_review
 from ai_review import ReviewScope
 from report import build_report, last_updated_at
-from matching_tracker import event_filter, rate
+from matching_tracker import event_filter, phone_list, rate
 from periods import shift_month
 from db import connect
 from tenant import workspace_scope
-from test_v4_features import V4Case, SALES_A, SALES_B, LISTING_HOUSE_B, BUYER_HOUSE
+from test_v4_features import V4Case, SALES_A, SALES_B, LISTING_HOUSE_B, LISTING_RUKO, BUYER_HOUSE
 from review_context import Knowledge
 from test_jev_review import JevCase, SECRET, DEEPSEEK
+
+
+class TrackerPhoneListTests(unittest.TestCase):
+    def test_phone_list(self):
+        self.assertEqual(phone_list(''), [])
+        self.assertEqual(phone_list('081234,6281234, 6285,,'), ['6281234', '6285'])
+        self.assertEqual(phone_list('abc'), [])
 
 
 class ReviewPolicyTests(unittest.TestCase):
@@ -126,6 +133,20 @@ class StockTrackerHTTPTests(V4Case):
         self.assertEqual(empty['totals']['matched'], 0)
         self.assertEqual(empty['totals']['total'], 1)
 
+
+    def test_tracker_filters_several_sales_numbers(self):
+        """The Sales watchlist checkboxes send several numbers separated by commas; one number still works."""
+        self.run_import([(BUYER_HOUSE, '~ Buyer'), (LISTING_HOUSE_B, '~ Listing'), (LISTING_RUKO, '~ Listing ruko')])
+        self.call(self.boss, '/stock/tracked', 'PUT', {'phones': [SALES_A, SALES_B]})
+        def phones(value):
+            overview = self.call(self.staff, '/matching-tracker?phone=' + value)
+            entities = self.call(self.staff, '/matching-tracker/entities?phone=' + value)['rows']
+            return sorted(row['phone'] for row in overview['sales']), overview['totals']['total'], len(entities)
+        both = phones('')
+        self.assertEqual(both, (sorted([SALES_A, SALES_B]), 2, 2))
+        self.assertEqual(phones(SALES_A), ([SALES_A], 1, 1))
+        self.assertEqual(phones(f'{SALES_A},{SALES_B}'), both)
+        self.assertEqual(phones('0' + SALES_B[2:] + ','), ([SALES_B], 1, 1))
 
 class SalesPreferenceHTTPTests(V4Case):
     def test_ai_review_tolerances_per_watchlist_number(self):

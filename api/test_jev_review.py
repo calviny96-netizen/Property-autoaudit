@@ -542,6 +542,40 @@ class RunTests(JevCase):
                 row['id'] for row in pairs if row['decision'] == filters['decision'] and row['engine_status'] == filters['level']
             ])
 
+    def test_ignore_memory_matching_reviews_and_exports_reviewed_pairs_again(self):
+        self.seed()
+        self.add_key()
+        windows = dict(buyer_date_from='', buyer_date_to='', listing_date_from='', listing_date_to='')
+        first = self.start(**windows)
+        self.work()
+        calls = len(self.fake.chats())
+        # Default: every pair was reviewed already, so nothing is left and the error points at the checkbox.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK))['pairs'], 0)
+        nothing = self.call(self.boss, '/ai/review-runs', 'POST', dict(windows, model=DEEPSEEK), status=400)
+        self.assertIn('Ignore Memory Matching', json.dumps(nothing))
+        # Ignore Memory Matching: the same pairs again; the same model and prompt reuse the earlier answers for free.
+        again = self.call(self.boss, '/ai/review-runs/estimate', 'POST', dict(windows, model=DEEPSEEK, ignore_reviewed=True))
+        self.assertEqual(again['pairs'], first['total'])
+        self.assertEqual((again['to_call'], again['cached']), (0, again['unique_inputs']))
+        second = self.start(ignore_reviewed=True, **windows)
+        self.assertEqual(second['total'], first['total'])
+        self.assertTrue(self.call(self.boss, f"/ai/review-runs/{second['id']}")['payload']['ignore_reviewed'])
+        # While that run is live its pairs stay reserved, even for another "Ignore Memory Matching" run.
+        self.assertEqual(self.call(self.boss, '/ai/review-runs/estimate', 'POST',
+                                   dict(windows, model=DEEPSEEK, ignore_reviewed=True))['pairs'], 0)
+        self.work()
+        self.assertEqual(len(self.fake.chats()), calls)
+        done = self.call(self.boss, f"/ai/review-runs/{second['id']}")
+        self.assertEqual((done['status'], done['cached'], done['recommend']), ('completed', second['total'],
+                         self.call(self.boss, f"/ai/review-runs/{first['id']}")['recommend']))
+        # The new run exports the AI-approved pairs again.
+        with ZipFile(io.BytesIO(self.call(self.boss, f"/ai/review-runs/{second['id']}/export"))) as bundle:
+            self.assertEqual(len(bundle.namelist()), 2)
+        # Another prompt is not covered by the earlier answers: the model reads the pairs again.
+        fresh = self.call(self.boss, '/ai/review-runs/estimate', 'POST',
+                          dict(windows, model=DEEPSEEK, ignore_reviewed=True, custom_prompt='Be strict about the area.'))
+        self.assertEqual((fresh['pairs'], fresh['to_call']), (first['total'], fresh['unique_inputs']))
+
     def test_cancel_stops_before_the_next_chunk(self):
         self.seed()
         self.add_key()

@@ -1,14 +1,15 @@
 'use client';
 
-import { useState } from 'react';
-import { Button } from '@heroui/react';
-import { History } from 'lucide-react';
-import { EmptyState, ErrorNotice, PageHeader, Panel, Segmented, SkeletonList, StatusBadge } from '@/components/app/primitives';
+import { useMemo, useState } from 'react';
+import { Button, Label, Popover, SearchField } from '@heroui/react';
+import { ChevronDown, History } from 'lucide-react';
+import { EmptyState, ErrorNotice, Notice, PageHeader, Panel, Segmented, SkeletonList, StatusBadge } from '@/components/app/primitives';
 import { PeriodPicker, periodFor, periodPresets, type Period } from '@/components/app/period-picker';
 import { query } from '@/lib/api';
 import { dateTime, formatPhone, number } from '@/lib/format';
 import { useData } from '@/lib/use-data';
 import { useApi } from '@/lib/workspace-context';
+import { cn } from '@/lib/utils';
 import type { Direction, Temperature } from '@/lib/types';
 
 type Counts = { total: number; matched: number; unmatched: number; pairs: number; matching_rate: number };
@@ -16,17 +17,21 @@ type Sales = Counts & { phone: string; label: string | null; last_match_at: stri
 type Overview = { totals: Counts; sales: Sales[]; days: { day: string; pairs: number; matched: number }[] };
 type Entity = { entity_id: string; public_id: string; entity_status: string; pairs: number; message: string | null; first_match_at: string | null; last_match_at: string | null };
 type Event = { id: number; entity_id: string; public_id: string; message: string | null; found_at: string; last_seen_at: string; first_status: Temperature; last_status: Temperature; active: boolean; source: string; agent_name: string | null; last_score: number; first_score: number };
+type SalesName = { phone: string; label: string | null };
 type Filters = { direction: Direction; phone: string; date_from: string; date_to: string; include_archived: boolean };
 
 export default function MatchingTrackerPage() {
   const api = useApi();
   const [direction, setDirection] = useState<Direction>('property');
   const [period, setPeriod] = useState<Period>(() => periodFor('month'));
-  const [phone, setPhone] = useState('');
+  // null = every number on the watchlist; a set = only the ticked numbers (sent as one comma-separated filter).
+  const [picked, setPicked] = useState<Set<string> | null>(null);
+  const phone = picked ? Array.from(picked).sort().join(',') : '';
+  const noneSelected = !!picked && picked.size === 0;
   const [includeArchived, setIncludeArchived] = useState(false);
   const filters: Filters = { direction, phone, date_from: period.from, date_to: period.to, include_archived: includeArchived };
-  const data = useData((signal) => api.get<Overview>(`/matching-tracker?${query(filters)}`, signal), [direction, period, phone, includeArchived]);
-  const allSales = useData((signal) => api.get<{ sales: { phone: string; label: string | null }[] }>('/matching-tracker/sales', signal), []);
+  const data = useData((signal) => api.get<Overview>(`/matching-tracker?${query(filters)}`, signal), [direction, period, phone, includeArchived], !noneSelected);
+  const allSales = useData((signal) => api.get<{ sales: SalesName[] }>('/matching-tracker/sales', signal), []);
   const totals = data.data?.totals;
   const noun = direction === 'property' ? 'listings' : 'buyers';
   return <div className="space-y-6">
@@ -34,20 +39,16 @@ export default function MatchingTrackerPage() {
     <Panel>
       <div className="flex flex-wrap items-end gap-5">
         <Segmented label="Track" value={direction} onChange={setDirection} options={[{ id: 'property', label: 'Listings → Buyers' }, { id: 'buyer', label: 'Buyers → Listings' }]} />
-        <label className="grid gap-1 text-sm font-medium">Sales watchlist
-          <select className="h-10 max-w-full rounded-xl border border-border bg-surface px-3" value={phone} onChange={(e) => setPhone(e.target.value)}>
-            <option value="">All sales</option>
-            {allSales.data?.sales.map((s) => <option key={s.phone} value={s.phone}>{s.label || formatPhone(s.phone)} · {formatPhone(s.phone)}</option>)}
-          </select>
-        </label>
+        <SalesWatchlistFilter sales={allSales.data?.sales ?? []} loading={allSales.loading} picked={picked} onPick={setPicked} />
         <PeriodPicker value={period} onChange={setPeriod} presets={periodPresets(['all', 'today', 'week', 'month', 'last_month', 'last_3_months'])} label="First match found" />
       </div>
       <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={includeArchived} onChange={(e) => setIncludeArchived(e.target.checked)} className="size-4 accent-[var(--accent)]" />Include archived / deleted inventory</label>
       <p className="mt-4 text-sm text-muted">Period = when a pair was first found (WIB). Matching rate = unique {noun} with at least one pair found in this period ÷ {includeArchived ? 'all recorded' : 'current'} watchlist {noun}. Each item counts once; inactive pairs remain in history.</p>
     </Panel>
+    {noneSelected && <Notice status="warning">Select at least one sales number in “Sales watchlist”, or Select all.</Notice>}
     <ErrorNotice message={data.error || allSales.error} onRetry={() => { data.reload(); allSales.reload(); }} />
     {data.loading && !data.data && <SkeletonList rows={3} />}
-    {totals && <>
+    {totals && !noneSelected && <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {[['Watchlist ' + noun, number(totals.total)], ['Matched ' + noun, number(totals.matched)], ['Matching rate', totals.matching_rate + '%'], ['Unique pairs', number(totals.pairs)]].map(([label, value]) =>
           <div key={label} className="rounded-2xl border border-border bg-surface p-5"><p className="text-sm text-muted">{label}</p><p className="mt-2 text-2xl font-semibold tabular-nums">{value}</p></div>)}
@@ -56,7 +57,7 @@ export default function MatchingTrackerPage() {
         <div className="overflow-x-auto"><table className="w-full text-left text-sm">
           <thead className="text-muted"><tr>{['Sales', noun === 'listings' ? 'Listings' : 'Buyers', 'Matched', 'Rate', 'Pairs', 'Last new match'].map((v) => <th className="px-3 py-3 font-medium" key={v}>{v}</th>)}</tr></thead>
           <tbody>{data.data?.sales.map((s) => <tr key={s.phone} className="border-t border-separator">
-            <td className="px-3 py-3"><button onClick={() => setPhone(s.phone)} className="text-left font-semibold text-accent hover:underline">{s.label || formatPhone(s.phone)}</button><p className="text-xs text-muted">{formatPhone(s.phone)}</p></td>
+            <td className="px-3 py-3"><button onClick={() => setPicked(new Set([s.phone]))} className="text-left font-semibold text-accent hover:underline">{s.label || formatPhone(s.phone)}</button><p className="text-xs text-muted">{formatPhone(s.phone)}</p></td>
             <td className="px-3 py-3">{number(s.total)}</td><td className="px-3 py-3">{number(s.matched)}</td>
             <td className="min-w-28 px-3 py-3"><span>{s.matching_rate}%</span><div className="mt-1 h-1.5 rounded-full bg-default"><div className="h-full rounded-full bg-accent" style={{ width: `${s.matching_rate}%` }} /></div></td>
             <td className="px-3 py-3">{number(s.pairs)}</td><td className="whitespace-nowrap px-3 py-3 text-muted">{dateTime(s.last_match_at)}</td>
@@ -73,6 +74,68 @@ export default function MatchingTrackerPage() {
       <EntityList key={query(filters)} filters={filters} />
     </>}
   </div>;
+}
+
+/** "Sales watchlist" filter: a dropdown of checkboxes, one per watchlist number, with Select all / Unselect all. */
+function SalesWatchlistFilter({ sales, loading, picked, onPick }: {
+  sales: SalesName[]; loading: boolean; picked: Set<string> | null; onPick: (next: Set<string> | null) => void;
+}) {
+  const [search, setSearch] = useState('');
+  const term = search.trim().toLowerCase();
+  const shown = useMemo(() => (term ? sales.filter((s) => `${s.label ?? ''} ${s.phone} ${formatPhone(s.phone)}`.toLowerCase().includes(term)) : sales), [sales, term]);
+  const isOn = (phone: string) => !picked || picked.has(phone);
+  const count = picked ? sales.filter((s) => picked.has(s.phone)).length : sales.length;
+  const name = (s: SalesName) => s.label || formatPhone(s.phone);
+
+  function toggle(phone: string) {
+    const next = new Set(picked ?? sales.map((s) => s.phone));
+    if (next.has(phone)) next.delete(phone); else next.add(phone);
+    onPick(sales.length > 0 && sales.every((s) => next.has(s.phone)) ? null : next);
+  }
+
+  const one = picked && count === 1 ? sales.find((s) => picked.has(s.phone)) : undefined;
+  const summary = !picked ? 'All sales' : count === 0 ? 'None selected' : one ? name(one) : `${number(count)} of ${number(sales.length)} sales`;
+  return (
+    <div className="grid gap-1 text-sm font-medium">
+      <span>Sales watchlist</span>
+      <Popover>
+        <Popover.Trigger>
+          <Button variant="secondary" className="h-10 max-w-full justify-between gap-2" aria-label={`Sales watchlist: ${summary}`}>
+            <span className="truncate">{summary}</span><ChevronDown className="size-4 shrink-0" aria-hidden="true" />
+          </Button>
+        </Popover.Trigger>
+        <Popover.Content placement="bottom start" className="w-[min(24rem,calc(100vw-1rem))]">
+          <Popover.Dialog aria-label="Sales watchlist" className="space-y-3 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-caption text-muted">{loading && !sales.length ? 'Loading sales…' : `${number(count)} of ${number(sales.length)} selected`}</span>
+              <div className="flex gap-1">
+                <Button size="sm" variant="tertiary" isDisabled={!picked} onPress={() => onPick(null)}>Select all</Button>
+                <Button size="sm" variant="tertiary" isDisabled={count === 0} onPress={() => onPick(new Set())}>Unselect all</Button>
+              </div>
+            </div>
+            {sales.length > 8 && (
+              <SearchField value={search} onChange={setSearch} aria-label="Search sales">
+                <Label className="sr-only">Search sales</Label>
+                <SearchField.Group><SearchField.SearchIcon /><SearchField.Input placeholder="Search by name or phone" /><SearchField.ClearButton /></SearchField.Group>
+              </SearchField>
+            )}
+            <ul className="max-h-72 divide-y divide-separator overflow-y-auto overscroll-contain rounded-xl border border-border bg-surface">
+              {shown.map((s) => (
+                <li key={s.phone}>
+                  <label className={cn('grid min-h-11 cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 px-3 py-2', isOn(s.phone) ? 'bg-accent-soft/35' : 'hover:bg-surface-secondary/70')}>
+                    <input type="checkbox" checked={isOn(s.phone)} onChange={() => toggle(s.phone)} className="row-span-2 mt-0.5 size-5 shrink-0 cursor-pointer accent-[var(--accent)]" />
+                    <span className="truncate font-semibold text-foreground">{name(s)}</span>
+                    <span className="text-xs font-normal text-muted">{formatPhone(s.phone)}</span>
+                  </label>
+                </li>
+              ))}
+              {!shown.length && <li className="px-3 py-4 text-center text-sm font-normal text-muted">{term ? `No sales match “${search.trim()}”.` : 'No sales numbers on the watchlist.'}</li>}
+            </ul>
+          </Popover.Dialog>
+        </Popover.Content>
+      </Popover>
+    </div>
+  );
 }
 
 function EntityList({ filters }: { filters: Filters }) {
