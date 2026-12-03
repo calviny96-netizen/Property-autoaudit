@@ -136,6 +136,9 @@ class ExternalAiReviewTests(V4Case):
         imported = self.call(self.boss, f"{BATCH_PATH}/{refs[1]['batch_id']}/results", 'POST', {'results': results})
         summary = self.call(self.boss, f"/ai/review-runs/{imported['run_id']}")
         self.assertEqual((summary['prompt_version'], summary['payload']['batch_label']), ('external-v2', 'Sales Sari'))
+        # Each import stays a review of its own (parallel batches only join the batches of a manual start).
+        self.assertNotIn('start', summary)
+        self.assertEqual([run['id'] for run in self.call(self.boss, '/ai/review-runs')['runs']], [imported['run_id']])
 
     def test_external_v1_batches_stay_readable_and_importable(self):
         self.seed()

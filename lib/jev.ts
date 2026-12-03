@@ -39,9 +39,10 @@ export function priceText(pricing: AiPricing | null | undefined, rate = DEFAULT_
 }
 
 /** A review's title as the viewer may see it: company accounts see "AI Review", never the model behind it. */
-export function reviewTitle(review: { model?: string | null; model_label?: string | null; payload?: { batch_label?: string } | null }, technical: boolean) {
+export function reviewTitle(review: { model?: string | null; model_label?: string | null; payload?: { batch_label?: string } | null; start?: { batch_count: number } | null }, technical: boolean) {
   const base = review.model === 'external' ? review.model_label || 'External AI Review' : technical && review.model_label ? review.model_label : 'AI Review';
-  // A start split per sales number with a preference: "AI Review · Sales Budi" / "AI Review · Company setting".
+  // A start split into batches is one review: "AI Review · 3 batches". A single batch: "AI Review · Sales Budi".
+  if (review.start) return `${base} · ${review.start.batch_count} batches`;
   return review.payload?.batch_label ? `${base} · ${review.payload.batch_label}` : base;
 }
 
