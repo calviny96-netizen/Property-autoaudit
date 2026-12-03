@@ -274,6 +274,33 @@ class UniverseTests(FastMatchingCase):
         for name in ('requests', 'listings', 'canonical_by_id', 'monitored_ids'):
             self.assertEqual(getattr(full, name), getattr(light, name), name)
 
+    def test_a_document_changed_after_the_grouping_stream_drops_out(self):
+        """The full rows are a later statement than the grouping: documents that stopped qualifying are not matched."""
+        from analysis_window import window_start
+        from db import connect
+        from matching_scope import load_matching_scope
+        original = matcher._full_rows
+        changed = []
+
+        def full_rows(conn, ids, company_id, window, document_type):
+            if not changed and ids and document_type == 'property_listing':
+                with connect() as other:
+                    other.execute("UPDATE xm.documents SET active=false WHERE id=%s::uuid", (ids[0],))
+                    other.execute("UPDATE xm.documents SET review_status='review' WHERE id=%s::uuid", (ids[1],))
+                    other.commit()
+                changed.extend(ids[:2])
+            return original(conn, ids, company_id, window, document_type)
+        with workspace_scope(self.company_id), connect() as conn:
+            scope = load_matching_scope(conn, self.company_id)
+            window = window_start(conn, self.company_id)
+            before = matcher.load_universe(conn, self.company_id, scope, window)
+            with patch.object(matcher, '_full_rows', full_rows):
+                after = matcher.load_universe(conn, self.company_id, scope, window)
+        self.assertEqual(len(changed), 2)
+        self.assertEqual(len(after.listings), len(before.listings) - 2)
+        self.assertFalse({str(row['id']) for row in after.listings} & set(changed))
+        self.assertEqual(after.requests, before.requests)
+
     def test_company_scope_matches_the_legacy_grouping(self):
         self.check('company')
 
@@ -527,9 +554,30 @@ class KeepAliveTests(unittest.TestCase):
                 qdrant._request_keepalive('POST', '/x', {})
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
 
+    def test_a_redirect_is_left_to_urllib(self):
+        connections = []
+        url = self.serve(self.handler(connections, lambda: (307, {})))
+        with patch.object(qdrant, 'QDRANT_URL', url):
+            with self.assertRaises(urllib.error.HTTPError) as keepalive:
+                qdrant._request_keepalive('POST', '/x', {})
+            with self.assertRaises(urllib.error.HTTPError) as plain:
+                qdrant._request('POST', '/x', {})
+        self.assertEqual((keepalive.exception.code, plain.exception.code), (307, 307))
+
+    def test_the_proxy_check_runs_once_per_url(self):
+        calls = []
+        qdrant._proxy_verdicts.clear()
+        self.addCleanup(qdrant._proxy_verdicts.clear)
+        with patch.object(qdrant, '_proxied', lambda: calls.append(1) or False):
+            self.assertEqual([qdrant._keepalive_allowed() for _ in range(3)], [True] * 3)
+        self.assertEqual(len(calls), 1)
+
     def test_proxy_settings_keep_the_urllib_path(self):
         calls = []
         qdrant.enable_keepalive()
+        self.addCleanup(setattr, qdrant._local, 'keepalive', False)
+        qdrant._proxy_verdicts.clear()
+        self.addCleanup(qdrant._proxy_verdicts.clear)
         with patch.object(qdrant, '_proxied', lambda: True), patch.object(qdrant, '_request', lambda *a, **kw: calls.append(a) or {'result': {'points': ['p']}}):
             self.assertEqual(qdrant.query([0.1]), ['p'])
         self.assertEqual(len(calls), 1)

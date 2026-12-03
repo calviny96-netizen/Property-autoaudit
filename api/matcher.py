@@ -124,8 +124,12 @@ class Universe:
 # One group per content_group(row): an empty string is falsy in Python, hence NULLIF. COLLATE "C" compares by bytes,
 # which is how equality is decided anyway, and sorts long texts much faster than the locale collation.
 _GROUP_SQL = '''COALESCE(NULLIF(d.content_key,''), NULLIF(d.segment_text,''), r.raw_text) COLLATE "C"'''
+# The grouping stream and the full-row fetch are separate statements (tens of seconds apart on a large company) and
+# the transaction is READ COMMITTED, so the fetch repeats the stream's filters: a document deactivated, sent to review
+# or deleted in between drops out of this run instead of being matched.
 _FULL_ROWS_SQL = ("SELECT d.*,r.raw_text FROM xm.documents d JOIN xm.raw_messages r ON r.id=d.raw_message_id "
-                  "WHERE d.id = ANY(%s::uuid[]) ORDER BY d.id")
+                  "WHERE d.id = ANY(%s::uuid[]) AND d.company_id=%s AND d.document_type=%s AND d.active{review}"
+                  + in_window_sql('r') + " ORDER BY d.id")
 
 
 def _scope_columns(scope):
@@ -174,10 +178,11 @@ def _stream_groups(conn, company_id, window, scope, document_type, universe, wit
     return sorted(groups)
 
 
-def _full_rows(conn, ids):
+def _full_rows(conn, ids, company_id, window, document_type):
+    sql = _FULL_ROWS_SQL.format(review=" AND d.review_status='auto'" if document_type == 'property_listing' else '')
     rows = []
     for start in range(0, len(ids), 2000):
-        rows.extend(conn.execute(_FULL_ROWS_SQL, (ids[start:start + 2000],)).fetchall())
+        rows.extend(conn.execute(sql, (ids[start:start + 2000], company_id, document_type, window)).fetchall())
     return rows
 
 
@@ -188,8 +193,8 @@ def load_universe(conn, company_id, scope, window, with_members=True) -> Univers
     universe = Universe([], [], {}, set())
     request_ids = _stream_groups(conn, company_id, window, scope, 'buyer_request', universe, with_members)
     listing_ids = _stream_groups(conn, company_id, window, scope, 'property_listing', universe, with_members)
-    universe.requests = _full_rows(conn, request_ids)
-    universe.listings = _full_rows(conn, listing_ids)
+    universe.requests = _full_rows(conn, request_ids, company_id, window, 'buyer_request')
+    universe.listings = _full_rows(conn, listing_ids, company_id, window, 'property_listing')
     return universe
 
 

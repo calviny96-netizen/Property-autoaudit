@@ -53,6 +53,16 @@ def _proxied() -> bool:
     return bool(urllib.request.getproxies().get(parts.scheme)) and not urllib.request.proxy_bypass(parts.hostname or '')
 
 
+_proxy_verdicts = {}
+
+
+def _keepalive_allowed() -> bool:
+    """_proxied() decided once per Qdrant URL: the environment does not change while the process runs."""
+    if QDRANT_URL not in _proxy_verdicts:
+        _proxy_verdicts[QDRANT_URL] = not _proxied()
+    return _proxy_verdicts[QDRANT_URL]
+
+
 def _drop_connection() -> None:
     conn = getattr(_local, 'conn', None)
     _local.conn = None
@@ -91,6 +101,10 @@ def _request_keepalive(method: str, path: str, payload=None, timeout: int = 20):
                 time.sleep(2 ** attempt)
             attempt += 1
             continue
+        if 300 <= response.status < 400:
+            # A proxy or load balancer answering with a redirect: urllib knows what to do with it, this client does not.
+            _drop_connection()
+            return _request(method, path, payload, timeout)
         if response.status >= 400:
             raise urllib.error.HTTPError(f"{QDRANT_URL}{path}", response.status, response.reason, response.headers, io.BytesIO(data))
         return json.loads(data.decode("utf-8"))
@@ -119,7 +133,10 @@ def ensure_purpose_index() -> bool:
     """Payload index on transaction_type: the purpose filter of ``query`` then no longer reads payloads from disk.
 
     An existing index is left alone. The build runs in Qdrant in the background (wait=false), so a big
-    collection does not hold up startup. Returns True when it asked for the index."""
+    collection does not hold up startup. Returns True when it asked for the index.
+
+    With the index Qdrant may plan the filtered search differently, and an approximate search can then return another
+    top 50 than today: turn it on as its own step, after comparing the matches against the unindexed collection."""
     schema = _request("GET", f"/collections/{COLLECTION}").get("result", {}).get("payload_schema", {})
     if "transaction_type" in schema:
         return False
@@ -159,7 +176,7 @@ def query(vector: list[float], document_type: str | None = None, category: str |
     if transaction_types:
         # Purpose first: semantic slots go only to listings whose purpose can match.
         conditions.append({"key": "transaction_type", "match": {"any": list(transaction_types)}})
-    send = _request_keepalive if getattr(_local, 'keepalive', False) and not _proxied() else _request
+    send = _request_keepalive if getattr(_local, 'keepalive', False) and _keepalive_allowed() else _request
     result = send(
         "POST",
         f"/collections/{COLLECTION}/points/query",
