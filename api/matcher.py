@@ -5,6 +5,9 @@ Two implementations produce the same ``xm.matches`` rows:
 * ``_recompute_matches_legacy``: the original single function. It runs unless ``XM_MATCHING_FAST`` is set.
 * ``_recompute_matches_fast`` (``XM_MATCHING_FAST=1``): the same algorithm in reusable pieces.
 
+``XM_INCREMENTAL_MATCHING=shadow|on`` (default ``off``) runs ``matching_incremental.run`` instead: the fast pieces below
+plus the recorded state, and for imports an incremental run when it is allowed.
+
 Pieces of the fast path (the incremental matcher builds on them):
 
 * ``load_universe(conn, company_id, scope, window)`` -> ``Universe``: the canonical buyers and listings (one row per
@@ -119,6 +122,8 @@ class Universe:
     canonical_by_id: dict    # every in-window active auto listing id -> canonical id
     monitored_ids: set       # canonical ids (buyers and listings) of groups where any copy passes the scope
     members: dict = field(default_factory=dict)   # canonical id -> [(document id, created_at)] of every copy
+    latest: object = None    # newest created_at among the documents of the universe (the incremental watermark)
+    dirty: set = field(default_factory=set)       # canonical ids of the groups with a copy created after ``dirty_since``
 
 
 # One group per content_group(row): an empty string is falsy in Python, hence NULLIF. COLLATE "C" compares by bytes,
@@ -139,10 +144,11 @@ def _scope_columns(scope):
     return ', d.contact_phone, d.contact_phones', ('contact_phone', 'contact_phones')
 
 
-def _stream_groups(conn, company_id, window, scope, document_type, universe, with_members):
+def _stream_groups(conn, company_id, window, scope, document_type, universe, with_members, dirty_since=None):
     """Stream (id, canonical id, created_at, scope columns) of the in-window active documents of one type.
 
-    Fills ``universe`` (canonical_by_id for listings, members, monitored_ids) and returns the sorted canonical ids.
+    Fills ``universe`` (canonical_by_id for listings, members, monitored_ids, latest, and dirty when ``dirty_since`` is
+    given: the groups with a copy created after it) and returns the sorted canonical ids.
     Memory stays flat: a copy keeps only its ids and date, never its text."""
     listings = document_type == 'property_listing'
     select, keys = _scope_columns(scope)
@@ -154,12 +160,17 @@ def _stream_groups(conn, company_id, window, scope, document_type, universe, wit
     # In sales mode includes() reads only the phones: judge each distinct contact once.
     verdicts = {} if scope.mode == 'sales' else None
     groups, dates = {}, {}
+    latest, dirty = universe.latest, universe.dirty
     with conn.cursor(name='xm_universe_' + document_type, row_factory=tuple_row) as cursor:
         cursor.itersize = 5000
         cursor.execute(sql, (company_id, document_type, window))
         for doc_id, canonical, created_at, *extra in cursor:
             canonical = groups.setdefault(canonical, canonical)
             created_at = dates.setdefault(created_at, created_at)
+            if latest is None or created_at > latest:
+                latest = created_at
+            if dirty_since is not None and created_at > dirty_since:
+                dirty.add(canonical)
             if listings:
                 universe.canonical_by_id[doc_id] = canonical
             if with_members:
@@ -175,6 +186,7 @@ def _stream_groups(conn, company_id, window, scope, document_type, universe, wit
                 included = verdicts[key]
             if included:
                 monitored.add(canonical)
+    universe.latest = latest
     return sorted(groups)
 
 
@@ -186,13 +198,15 @@ def _full_rows(conn, ids, company_id, window, document_type):
     return rows
 
 
-def load_universe(conn, company_id, scope, window, with_members=True) -> Universe:
+def load_universe(conn, company_id, scope, window, with_members=True, dirty_since=None) -> Universe:
     """The in-window documents grouped by content (the groups ``content_group`` makes), see the module docstring.
 
-    ``members`` costs about 100 MB on 470k documents; a full run does not read it and asks without."""
+    ``members`` costs about 100 MB on 470k documents; a full run does not read it and asks without.
+    ``dirty_since`` (a timestamp) also collects ``dirty``, the canonical ids of the groups that have a copy created after it;
+    ``latest`` (the newest created_at of the universe) is always set."""
     universe = Universe([], [], {}, set())
-    request_ids = _stream_groups(conn, company_id, window, scope, 'buyer_request', universe, with_members)
-    listing_ids = _stream_groups(conn, company_id, window, scope, 'property_listing', universe, with_members)
+    request_ids = _stream_groups(conn, company_id, window, scope, 'buyer_request', universe, with_members, dirty_since)
+    listing_ids = _stream_groups(conn, company_id, window, scope, 'property_listing', universe, with_members, dirty_since)
     universe.requests = _full_rows(conn, request_ids, company_id, window, 'buyer_request')
     universe.listings = _full_rows(conn, listing_ids, company_id, window, 'property_listing')
     return universe
@@ -474,9 +488,28 @@ def recompute_matches(company_id: str | None = None, limit_per_request: int | No
         return _recompute_matches(company_id, limit_per_request, source, import_id, agent_name, matching_mode, progress)
 
 
+def incremental_mode() -> str:
+    """``XM_INCREMENTAL_MATCHING``: ``off`` (default; anything unknown is off), ``shadow`` or ``on``. Read on every run."""
+    value = os.getenv('XM_INCREMENTAL_MATCHING', '').strip().lower()
+    return value if value in ('shadow', 'on') else 'off'
+
+
 def _recompute_matches(company_id, limit_per_request, source='recompute', import_id=None, agent_name=None, matching_mode=None, progress=None):
+    flag = incremental_mode()
+    if flag != 'off':
+        return _recompute_matches_tracked(company_id, limit_per_request, source, import_id, agent_name, matching_mode, progress, flag)
     run = _recompute_matches_fast if fast_enabled() else _recompute_matches_legacy
     return run(company_id, limit_per_request, source, import_id, agent_name, matching_mode, progress)
+
+
+def _recompute_matches_tracked(company_id, limit_per_request, source, import_id, agent_name, matching_mode, progress, flag):
+    """``XM_INCREMENTAL_MATCHING`` shadow or on: the fast pieces, recording the state an incremental run starts from, and for
+    ``on`` the incremental run itself when it is allowed (see ``matching_incremental``)."""
+    import matching_incremental
+    progress = progress or job_progress.current()
+    with connect() as conn:
+        return matching_incremental.run(conn, company_id, limit_per_request=limit_per_request, source=source, import_id=import_id,
+                                        agent_name=agent_name, matching_mode=matching_mode, progress=progress, flag=flag)
 
 
 def _recompute_matches_legacy(company_id, limit_per_request, source='recompute', import_id=None, agent_name=None, matching_mode=None, progress=None):

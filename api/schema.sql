@@ -829,3 +829,39 @@ CREATE TABLE IF NOT EXISTS xm.mcp_confirmations (
  expires_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mcp_confirmations_expiry_idx ON xm.mcp_confirmations(expires_at);
+
+-- Incremental matching (api/matching_incremental.py, XM_INCREMENTAL_MATCHING=off|shadow|on). Both tables are written only
+-- while the flag is not 'off'; the code checks that they exist before using them and runs a full recompute without them.
+-- matching-state:begin
+CREATE TABLE IF NOT EXISTS xm.matching_state (
+ company_id text PRIMARY KEY,
+ -- max(created_at) of the documents the last run matched: documents created later are "new" for the next run
+ watermark_at timestamptz,
+ fingerprint text NOT NULL,                       -- every non-document input of the matcher (settings, scope, location data, code, ...)
+ fingerprint_parts jsonb NOT NULL DEFAULT '{}'::jsonb,
+ membership_digest text NOT NULL,                 -- additive hash of the document rows created at or before the watermark
+ membership_docs bigint NOT NULL DEFAULT 0,
+ matches_digest text NOT NULL DEFAULT '',         -- hash of the xm.matches rows the run left behind
+ buyer_docs integer NOT NULL DEFAULT 0,           -- unique buyer / listing groups the run matched
+ listing_docs integer NOT NULL DEFAULT 0,
+ last_full_at timestamptz,
+ last_incremental_at timestamptz,
+ nightly_attempt_at timestamptz,                  -- last time the worker tried the scheduled full recompute
+ mode text NOT NULL DEFAULT 'on',                 -- flag value of the run that wrote the row
+ details jsonb NOT NULL DEFAULT '{}'::jsonb,      -- last run: path, fallback reason, counts, seconds per stage
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+-- The Qdrant hits the semantic score of each canonical buyer used in the last run: one row per category, in the order the
+-- run asked for them (a listing in two categories takes the score of the later one). A buyer whose Qdrant call failed has
+-- one row with failed=true and is recomputed live by the next incremental run.
+CREATE TABLE IF NOT EXISTS xm.matching_hits (
+ company_id text NOT NULL,
+ buyer_id uuid NOT NULL,
+ position integer NOT NULL,
+ category text,
+ failed boolean NOT NULL DEFAULT false,
+ hits jsonb NOT NULL DEFAULT '[]'::jsonb,         -- [[postgres_id, score], ...] as Qdrant returned them
+ recorded_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (company_id, buyer_id, position)
+);
+-- matching-state:end
