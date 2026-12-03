@@ -1,6 +1,7 @@
 import collections
 import hashlib
 import math
+import os
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
@@ -1918,6 +1919,24 @@ _BROKER_BRIEF = re.compile(
 )
 
 
+# Seller-first guard (PARSER_SELLER_FIRST, default on; set to 0/false/off to restore the previous behaviour).
+# A text that opens with "JUAL / DIJUAL / DISEWAKAN / FOR SALE / FOR RENT / SEWA CEPAT" is a listing even when its
+# marketing copy says "cari rumah ...?", "mencari", "mau sewa", "butuh cepat laku" or "(buyer only)" (no co-broking).
+# Only a strong, unambiguous request phrase can override it.
+_SELLER_HEAD = re.compile(
+    r"^\s*(?:(?:new|hot|urgent|update|ready|promo)\s+)?(?:di\s?jual|jual|di\s?sewakan|dikontrakk?an|for\s+(?:sale|rent|lease)|sewa\s+cepat)\b")
+_STRONG_REQUEST = re.compile(
+    r"\b(?:buyer|renter|investor)\s+(?:request|need|cari|butuh)\b|\b(?:request|req)\s+(?:renter|investor)\b"
+    r"|\brenter\s+req(?:uest)?\b|\bkebutuhan\s+(?:buyer|renter)\b|\b(?:dicari|cari)\s+(?:beli|sewa)\b"
+    r"|\bwt[bsr]\b|\bklien\s+cari\b|\bjapri\s+spek\b|\bhot\s+(?:buyer|renter)\b")
+_PRICE_EVIDENCE = re.compile(r"\b(?:harga|hrg|price|rp)\b|💰")
+_SPEC_EVIDENCE = re.compile(r"\b(?:lt|lb|luas|luas tanah|l tanah|shm|hgb)\s*\d*\b|\b(?:lt|lb)\d+")
+
+
+def seller_first_enabled() -> bool:
+    return os.environ.get("PARSER_SELLER_FIRST", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
 def _classification(text: str) -> tuple[str, float]:
     lower = normalized(text)
     if not lower or lower in NOISE_EXACT or len(lower) < 18:
@@ -1946,6 +1965,15 @@ def _classification(text: str) -> tuple[str, float]:
                    or (re.search(r'\bada (?:yg|yang) pegang unit\b', signal) and 'klien minat' in signal))
     if buyer_brief and not re.search(r'\b(?:dijual|disewakan|for sale|for rent)\b', signal):
         return "buyer_request", 0.9
+    if request_hits and property_hits and seller_first_enabled() and not _STRONG_REQUEST.search(signal):
+        head = signal.lstrip()
+        if _SELLER_HEAD.search(head):
+            return "property_listing", 0.9
+        # Marketing hook inside a stock listing: seller marker up front, price and spec evidence, no budget.
+        if (re.search(r"\b(?:dijual|di jual|disewakan|di sewakan|for sale|for rent)\b", head[:150])
+                and _PRICE_EVIDENCE.search(signal) and _SPEC_EVIDENCE.search(signal)
+                and "budget" not in signal and not _SECTION_HEADING.search(text.lower())):
+            return "property_listing", 0.85
     sales_pitch = listing_hits or re.search(r"\b(?:ready|siap huni|bonus|furnished|pilihan yang tepat)\b", signal) or re.search(r"cari[^\n?]{0,100}\?", lower)
     concrete_stock = re.search(r"\bharga\b", signal) and re.search(r"\b(?:lt|luas tanah|lb)\b", signal)
     if concrete_stock and sales_pitch and not explicit_request:
@@ -3748,13 +3776,17 @@ def _part_kind(text, whole, siblings):
     """Classification for a split part that does not classify on its own (R1): its own request marker,
     else the whole bubble's kind, else its siblings' kind, else a weak request cue."""
     text = normalized(_URL.sub(" ", text))
+    flagged = seller_first_enabled()
+    if flagged and _SELLER_HEAD.search(re.sub(r"[^a-z0-9]+", " ", text).lstrip()) and not _STRONG_REQUEST.search(text):
+        return "property_listing"  # "*JUAL RUMAH ... (Butuh Cepat Laku)*" is the seller's own part
     if _REQUEST_CUE.search(text):
         return "buyer_request"
     if whole in _DOCUMENT_KINDS:
         return whole
     if siblings:
         return max(_DOCUMENT_KINDS, key=siblings.count)
-    return "buyer_request" if _WEAK_REQUEST_CUE.search(text) else "property_listing"
+    weak = re.compile(r"\b(?:cari|budget)\b") if flagged else _WEAK_REQUEST_CUE  # "butuh" is also seller copy
+    return "buyer_request" if weak.search(text) else "property_listing"
 
 
 def parse_bubble(text: str, author: str | None = None, glossary=None) -> list[ParsedDocument]:
