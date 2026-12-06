@@ -39,7 +39,8 @@ from embedding import embed
 from tenant import workspace_id, workspace_scope
 
 # Flags the matcher variants are switched with. Each run sets exactly the flags it is given and unsets the others,
-# so a run never inherits a flag from the shell.
+# so a run never inherits a flag from the shell. The fast path is the default of the matcher, so a run that does not
+# name XM_MATCHING_FAST gets XM_MATCHING_FAST=0 here: without the flag a run is the legacy engine, as before.
 FLAGS = ('XM_MATCHING_FAST', 'XM_INCREMENTAL_MATCHING')
 CANDIDATES = {'legacy': {}, 'fast': {'XM_MATCHING_FAST': '1'}, 'incremental': {'XM_INCREMENTAL_MATCHING': 'on'},
               'shadow': {'XM_INCREMENTAL_MATCHING': 'shadow'}}
@@ -287,6 +288,7 @@ def flags(env=None):
     for name in names:
         os.environ.pop(name, None)
     os.environ.update(env)
+    os.environ.setdefault('XM_MATCHING_FAST', '0')
     try:
         yield
     finally:

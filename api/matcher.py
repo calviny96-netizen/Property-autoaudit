@@ -2,8 +2,8 @@
 
 Two implementations produce the same ``xm.matches`` rows:
 
-* ``_recompute_matches_legacy``: the original single function. It runs unless ``XM_MATCHING_FAST`` is set.
-* ``_recompute_matches_fast`` (``XM_MATCHING_FAST=1``): the same algorithm in reusable pieces.
+* ``_recompute_matches_fast``: the algorithm in reusable pieces. It runs by default.
+* ``_recompute_matches_legacy`` (``XM_MATCHING_FAST=0``): the original single function, kept as the rollback.
 
 ``XM_INCREMENTAL_MATCHING=shadow|on`` (default ``off``) runs ``matching_incremental.run`` instead: the fast pieces below
 plus the recorded state, and for imports an incremental run when it is allowed.
@@ -103,9 +103,10 @@ def _near_duplicate(left_tokens: set[str], right_tokens: set[str]) -> bool:
     return len(left_tokens & right_tokens) / len(left_tokens | right_tokens) >= 0.70
 
 
-# --------------------------------------------------------------------------- fast path (XM_MATCHING_FAST=1)
+# --------------------------------------------------------------------------- fast path (default; XM_MATCHING_FAST=0: legacy)
 def fast_enabled() -> bool:
-    return os.getenv('XM_MATCHING_FAST', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    """On unless the variable is set to something else than 1/true/yes/on (``XM_MATCHING_FAST=0`` is the rollback)."""
+    return os.getenv('XM_MATCHING_FAST', '1').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 def qdrant_threads() -> int:

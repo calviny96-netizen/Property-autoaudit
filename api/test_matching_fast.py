@@ -1,5 +1,6 @@
 """XM_MATCHING_FAST: the fast path must store exactly what the legacy run stores, with the same side effects."""
 import http.server
+import os
 import json
 import threading
 import time
@@ -210,7 +211,10 @@ class EquivalenceTests(FastMatchingCase):
                 self.assertEqual(matcher.recompute_matches(self.company_id), 7)
             with patch.dict('os.environ', {'XM_MATCHING_FAST': '1', 'XM_INCREMENTAL_MATCHING': 'off'}):
                 self.assertEqual(matcher.recompute_matches(self.company_id), 9)
-        self.assertEqual((legacy.call_count, fast.call_count), (2, 1))
+            with patch.dict('os.environ', {'XM_INCREMENTAL_MATCHING': 'off'}):
+                os.environ.pop('XM_MATCHING_FAST', None)  # not set: the fast path is the default
+                self.assertEqual(matcher.recompute_matches(self.company_id), 9)
+        self.assertEqual((legacy.call_count, fast.call_count), (2, 2))
 
 
 class UniverseTests(FastMatchingCase):

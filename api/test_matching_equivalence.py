@@ -77,7 +77,7 @@ class CompareTests(unittest.TestCase):
     def test_flags_set_exactly_the_given_flags_and_restore(self):
         with patch.dict(os.environ, {'XM_MATCHING_FAST': '1', 'XM_INCREMENTAL_MATCHING': 'shadow', 'OTHER_FLAG': 'x'}):
             with eq.flags({'XM_INCREMENTAL_MATCHING': 'on'}):
-                self.assertNotIn('XM_MATCHING_FAST', os.environ)
+                self.assertEqual(os.environ['XM_MATCHING_FAST'], '0')  # not named: the legacy engine, not the default
                 self.assertEqual(os.environ['XM_INCREMENTAL_MATCHING'], 'on')
             with eq.flags():
                 self.assertNotIn('XM_INCREMENTAL_MATCHING', os.environ)

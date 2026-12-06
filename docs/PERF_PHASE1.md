@@ -359,3 +359,11 @@ dilepas di `finally`.
 - `perf/phase1` = `origin/main` + gelombang 2 (incremental matching, bagian 11). Selisihnya 9 file, semua aditif; `XM_INCREMENTAL_MATCHING` default `off`, jadi tanpa flag perilakunya sama dengan main. Tabel `xm.matching_state` dan `xm.matching_hits` dibuat migrasi tapi tidak diisi selama flag `off`.
 - Full suite di atas `perf/phase1` (DB tes baru tiap mode): flag off, `XM_MATCHING_FAST=1`, dan `XM_MATCHING_FAST=1 XM_INCREMENTAL_MATCHING=on` masing-masing 904 tes, 8 gagal yang sama: 6 lama (scope_lock ×2, scope_update_queue ×1, v4_features ×3) dan 2 yang tergantung jam (v50_platform, v50_progress), yang juga gagal di base.
 - Rollout yang disarankan setelah deploy: `XM_MATCHING_FAST=1` dulu, lalu `XM_INCREMENTAL_MATCHING=shadow` beberapa hari sambil membaca audit `incremental_shadow`, baru `on`. Rollback kapan saja: hapus flag dan restart worker.
+
+## 13. Fast path jadi default (6 Des 2026)
+
+- `XM_MATCHING_FAST` sekarang **default menyala**: tanpa variabel itu di env, hitung penuh memakai `_recompute_matches_fast`. Server tidak perlu mengubah env; cukup deploy dan restart worker.
+- Rollback tanpa deploy ulang: set `XM_MATCHING_FAST=0` di env API + worker, lalu restart worker. Kode lama (`_recompute_matches_legacy`) tidak diubah.
+- Harness (`matching_equivalence.py`): run yang tidak menyebut `XM_MATCHING_FAST` tetap berarti engine lama (harness mengisi `XM_MATCHING_FAST=0`), jadi perbandingan `fast` vs `legacy` tetap berlaku.
+- Verifikasi di laptop sebelum push, RayWhite setelah upload 5–6 Des (8.234 listing, 1.927 buyer): upload end-to-end lewat worker dengan fast selesai 242 dtk (match 167 dtk); harness fast vs legacy pada data yang sama: 5.483 baris `matches` dan `group_matches` identik, 0 selisih; fast 99,8 dtk / 265 MB, legacy 154,5 dtk / 397 MB.
+- `XM_INCREMENTAL_MATCHING` tetap default `off`.
