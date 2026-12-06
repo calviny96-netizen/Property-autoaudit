@@ -941,9 +941,71 @@ def _review_order(source, direction):
 
 EXACT_AVAILABLE_UP_TO = 1000  # below this many candidate pairs the scan reads them all, so "available" is exact
 
+# ---------------------------------------------------------------- which pairs of the scan a start reviews
+# The scan order (Hot, Warm, Custom; newest source first; every pair of a source) lets one message fill the start: a
+# buyer paired with 26 listings takes 26 of 100 pairs. "smart" (the default) reads a larger pool in that order and
+# reviews first the pairs most likely to be worth it; XM_AI_REVIEW_SELECTION=legacy keeps the scan order.
+#   1. Hot and Warm, all of them.
+#   2. Custom whose location the engine confirmed, at most BUYER_CAP pairs per buyer message.
+#   3. Custom where the engine could not place the buyer's location, at most BUYER_CAP per buyer message.
+#   4. The pairs step 2 held back, then those step 3 held back: a buyer gets more than BUYER_CAP pairs only when
+#      there is nothing else left to review.
+# Inside a step the scan order is kept. Nothing is dropped: a pair that is not reviewed now stays available.
+LOCATION_UNCONFIRMED = re.compile(r'requested location not confirmed|^Location not confirmed|'
+                                  r'exact location not confirmed \(buyer named', re.I)
+
+
+def selection_mode():
+    return 'legacy' if os.getenv('XM_AI_REVIEW_SELECTION', 'smart').strip().lower() == 'legacy' else 'smart'
+
+
+def _env_int(name, default, low, high):
+    try:
+        return min(max(int(os.getenv(name, '') or default), low), high)
+    except ValueError:
+        return default
+
+
+def buyer_cap():
+    return _env_int('XM_AI_REVIEW_BUYER_CAP', 5, 1, 1000)
+
+
+def pool_factor():
+    return _env_int('XM_AI_REVIEW_POOL', 4, 1, 20)
+
+
+def location_unconfirmed(pair):
+    return any(LOCATION_UNCONFIRMED.search(str(line)) for line in pair['target'].get('explanation') or [])
+
+
+def _buyer_key(pair):
+    buyer = pair['source'] if pair['direction'] == 'buyer' else pair['target']
+    return _part(buyer) or str(buyer.get('public_id') or buyer.get('id'))
+
+
+def prioritise(pairs, cap=None):
+    """``pairs`` (scan order) in the order a start reviews them, and what that order held back (see above)."""
+    cap = buyer_cap() if cap is None else cap
+    steps, taken = [[] for _ in range(5)], {}
+    for pair in pairs:
+        key = _buyer_key(pair)
+        if pair['status'] != 'custom':
+            step = 0
+        else:
+            unplaced = location_unconfirmed(pair)
+            step = (2 if unplaced else 1) if taken.get(key, 0) < cap else (4 if unplaced else 3)
+        if step < 3:
+            taken[key] = taken.get(key, 0) + 1
+        steps[step].append(pair)
+    return [pair for step in steps for pair in step], {'over_cap': len(steps[3]) + len(steps[4]),
+                                                        'location_unconfirmed': len(steps[2]) + len(steps[4])}
+
 
 def scan_candidates(conn, scope):
-    """(group_by, deduplicated pairs in review order, number of pairs found, is that number an upper bound?).
+    """(group_by, deduplicated pairs in review order, number of pairs found, is that number an upper bound?, selection).
+
+    With the smart selection (``selection_mode``) the scan below reads ``pool_factor`` times ``max_pairs`` pairs and
+    ``prioritise`` puts them in the order a start reviews them; ``selection`` says what that did.
 
     Review order: Hot, then Warm, then Custom; inside a status the newest source first; per source its list order.
     The per-status pair counts of every eligible source come from one query per direction; recommendations are then
@@ -985,7 +1047,9 @@ def scan_candidates(conn, scope):
         sources += [(direction, row) for row in groups_by_id.values()]
         yield 5 + int(25 * (index + 1) / len(directions))
     total = sum(row[f'{status}_count'] or 0 for _, row in sources for status in chosen)
-    limit = max(scope.max_pairs, total if total <= EXACT_AVAILABLE_UP_TO else 0)
+    smart = selection_mode() == 'smart'
+    # The smart selection chooses from a pool larger than the start, read in the same order.
+    limit = max(scope.max_pairs * (pool_factor() if smart else 1), total if total <= EXACT_AVAILABLE_UP_TO else 0)
     recommendations, seen, pairs = {}, set(), []
 
     def fetch(batch):
@@ -1040,7 +1104,11 @@ def scan_candidates(conn, scope):
     yield 90
     # Every queue ran out, or the scope was small enough to read whole: the count is exact.
     exact = len(pairs) < limit or limit >= total
-    return group_by, pairs, len(pairs) if exact else max(len(pairs), total), not exact
+    selection = {'mode': 'legacy'}
+    if smart:
+        pairs, held = prioritise(pairs)
+        selection = {'mode': 'smart', 'buyer_cap': buyer_cap(), 'pool': len(pairs), **held}
+    return group_by, pairs, len(pairs) if exact else max(len(pairs), total), not exact, selection
 
 
 def review_item(candidate, group_by, position, model, knowledge=None):
@@ -1088,7 +1156,7 @@ def plan_run(conn, scope):
 
 def plan_steps(conn, scope):
     require_listed(conn, scope.model)
-    group_by, pairs, available, approximate = yield from scan_candidates(conn, scope)
+    group_by, pairs, available, approximate, selection = yield from scan_candidates(conn, scope)
     yield 95
     version = prompt_version_for(scope.model)
     decision = version == DECISION_PROMPT_VERSION
@@ -1131,7 +1199,7 @@ def plan_steps(conn, scope):
         'model': scope.model, 'model_label': info.get('name') or model_label(scope.model), 'prompt_version': version, 'group_by': group_by,
         'model_kind': 'decision' if decision else 'text',
         'pairs': len(items), 'available': available, 'available_approx': approximate, 'capped': available > len(items),
-        'scan_truncated': False,
+        'scan_truncated': False, 'selection': selection,
         'unique_inputs': len(first), 'cached': len(first) - len(calls), 'to_call': len(calls),
         'tokens_in': tokens_in, 'tokens_out': tokens_out, 'cost': cost, 'price_varies': pricing is None, 'pricing': pricing,
         'by_status': {status: sum(1 for item in items if item['engine_status'] == status) for status in STATUS_ORDER},

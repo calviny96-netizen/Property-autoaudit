@@ -212,3 +212,25 @@ connection is kept. Rollback: `XM_OPENROUTER_IPV4_FIRST=0`. Tests: `test_review_
 
 Apartment unit types are hard: a studio is not a 1BR or 2BR, a 1BR is not a 2BR, and "2 BR jadi 1" needs at least a 2BR
 (production pair: Puncak Dharmahusada 2BR request vs a 24 m2 studio was recommended). A larger type is an issue.
+
+## Pemilihan pasangan untuk satu start (6 Des 2026)
+
+Masalah di data production 6 Des: satu pesan bukan properti yang terbaca sebagai buyer memakan 26 dari 100 pasangan RayWhite, dan
+pasangan yang lokasi buyer-nya tidak dikenali engine ("requested location not confirmed") hanya direkomendasikan AI 17% (RayWhite)
+dan 7,5% (Konig), dibanding 57% dan 68% untuk yang lokasinya dikenali.
+
+Urutan scan lama (Hot, Warm, Custom; sumber terbaru dulu; semua pasangan satu sumber) tetap dipakai untuk membaca kandidat, tetapi
+sekarang dibaca `XM_AI_REVIEW_POOL` × `max_pairs` pasangan (default 4×), lalu `ai_review.prioritise` mengurutkannya:
+
+1. Hot dan Warm, semuanya.
+2. Custom yang lokasinya dikenali engine, paling banyak `XM_AI_REVIEW_BUYER_CAP` pasangan per pesan buyer (default 5).
+3. Custom yang lokasi buyer-nya tidak dikenali engine, dengan batas per buyer yang sama.
+4. Pasangan yang ditahan langkah 2, lalu yang ditahan langkah 3. Seorang buyer mendapat lebih dari batasnya hanya kalau tidak ada
+   pasangan lain yang tersisa.
+
+Di dalam satu langkah urutan scan dipertahankan. Tidak ada pasangan yang dibuang: yang tidak di-review sekarang tetap tersedia untuk
+start berikutnya. Batas dihitung per teks pesan buyer, di kedua arah (Listing → Buyer dan Buyer → Listing).
+
+- `estimate.selection` melaporkan `mode`, `buyer_cap`, `pool`, `over_cap` dan `location_unconfirmed`.
+- Rollback tanpa deploy: `XM_AI_REVIEW_SELECTION=legacy` di env API + worker, lalu restart keduanya.
+- Tes: `api/test_review_selection.py`.
