@@ -390,6 +390,42 @@ export type Dashboard = {
   insights: string[];
 };
 
+export type ReportCard = { value: number; previous: number | null; change: number | null };
+export type ReportRegion = { key: string; label: string; buyers: number; buyers_prev: number; change: number | null; stock: number };
+export type ReportOpportunity = {
+  area: string; area_label: string; category: string; category_label: string; transaction: 'sale' | 'rent'; transaction_label: string;
+  buyers: number; stock: number; short: number;
+};
+export type ReportFact =
+  | { kind: 'region'; label: string; buyers: number; total: number; areas: { label: string; buyers: number }[] }
+  | ({ kind: 'opportunity' } & ReportOpportunity)
+  | { kind: 'stale'; listings: number; total: number };
+
+/** Everyone who posts in the uploaded chats. */
+export type MarketReport = {
+  cards: Record<'buyers' | 'posts' | 'senders' | 'listings', ReportCard>;
+  source: { chats: number; messages: number };
+  latest_data_date: string | null;
+  regions: ReportRegion[]; no_location: number; unknown_location: number;
+  areas: { region: string; label: string; rows: { key: string; label: string; buyers: number; stock: number }[] }[];
+  categories: Dashboard['categories']; transactions: Dashboard['transactions']; budget: Dashboard['budget'];
+  posts: { bucket: 'day' | 'week'; labels: string[]; current: number[]; previous: number[] };
+  hours: number[][];
+  opportunities: ReportOpportunity[];
+};
+
+/** Only messages in the company's matching scope (Sales watchlist or keywords). */
+export type TeamReport = {
+  mode: 'sales' | 'company'; terms: string[]; numbers: number; everyone: boolean; group_by: GroupBy;
+  cards: Record<'buyers' | 'listings' | 'matches' | 'ready', ReportCard>;
+  regions: ReportRegion[]; no_location: number; unknown_location: number;
+  ages: { week: number; month: number; old: number };
+  sales: { key: string; label: string; phone: string; ready: number; listings: number; buyers: number; old: number }[];
+};
+
+/** GET /dashboard/report: the one answer behind Home and its PDF. ``enabled`` false (server switch) = team overview only. */
+export type HomeReport = { enabled: boolean; overview: Dashboard; market?: MarketReport; team?: TeamReport; facts?: ReportFact[] };
+
 export type Stats = {
   statistics_updated_at?: string;
   raw_messages: number;

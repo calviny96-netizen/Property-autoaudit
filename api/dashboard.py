@@ -5,6 +5,7 @@ count once). Everything a person reads - periods, buckets, budget ranges,
 supply/demand gaps and the plain-language insights - is shaped here in Python.
 """
 import calendar
+from contextlib import nullcontext
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from typing import Literal
@@ -239,44 +240,48 @@ def make_insights(ctx):
     return out[:5]
 
 
-def _daily(conn, document_type, start, end):
-    low, high = bounds(start, end)
+def load_team_docs(conn):
+    """Read the documents inside the company's matching scope once, into a temporary table of this transaction.
+
+    Every team figure is counted from it. Before, each of some twenty figures searched the whole archive again.
+    """
     scope_sql, scope_params = document_scope_filter(conn)
+    fields = '''SELECT d.id, d.entity_id, d.document_type, e.status, e.public_id, r.sent_at, r.author, d.contact_name, d.contact_phone, d.contact_phones,
+                       d.locations, d.primary_category, d.categories, d.transaction_type, d.land_area_min, d.land_area_max, d.building_area_min, d.building_area_max,
+                       d.price_min, d.price_max, d.price_basis, d.rent_price_min, d.rent_price_max, d.rent_price_basis
+                FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id LEFT JOIN xm.entities e ON e.entity_id = d.entity_id'''
+    # A statement that creates a table takes no parameters, so it is filled in a second one.
+    conn.execute(f'CREATE TEMP TABLE team_docs ON COMMIT DROP AS {fields} WITH NO DATA')
+    conn.execute(f"INSERT INTO team_docs {fields} WHERE d.company_id = current_setting('xm.workspace_id') AND d.active" + scope_sql, scope_params)
+    conn.execute('ANALYZE team_docs')
+
+
+def _daily(conn, document_type, start, end):
     rows = conn.execute(
-        '''SELECT r.sent_at::date AS day, count(DISTINCT d.entity_id) AS n
-           FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
-           WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = %s AND e.status <> 'deleted'
-             AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + ' GROUP BY 1', [document_type, low, high, *scope_params]).fetchall()
+        '''SELECT sent_at::date AS day, count(DISTINCT entity_id) AS n FROM team_docs
+           WHERE document_type = %s AND status <> 'deleted' AND sent_at >= %s AND sent_at < %s GROUP BY 1''', (document_type, *bounds(start, end))).fetchall()
     return {row['day']: row['n'] for row in rows}
 
 
 def _distinct(conn, document_type, start, end):
-    low, high = bounds(start, end)
-    scope_sql, scope_params = document_scope_filter(conn)
-    row = conn.execute(
-        '''SELECT count(DISTINCT d.entity_id) AS n
-           FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
-           WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = %s AND e.status <> 'deleted'
-             AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql, [document_type, low, high, *scope_params]).fetchone()
-    return row['n']
+    return conn.execute(
+        '''SELECT count(DISTINCT entity_id) AS n FROM team_docs
+           WHERE document_type = %s AND status <> 'deleted' AND sent_at >= %s AND sent_at < %s''', (document_type, *bounds(start, end))).fetchone()['n']
 
 
-def _posting_activity(conn, low, high, scope_sql, scope_params):
+def _posting_activity(conn, low, high):
     """Count each entity once per calendar hour, then group those counts by weekday and hour in WIB."""
     rows = conn.execute(
         '''WITH hourly AS (
-             SELECT d.document_type, date_trunc('hour', r.sent_at) AS slot, count(DISTINCT d.entity_id) AS n
-             FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id
-             JOIN xm.entities e ON e.entity_id = d.entity_id
-             WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND e.status <> 'deleted'
-               AND d.document_type IN ('buyer_request', 'property_listing')
-               AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + '''
+             SELECT document_type, date_trunc('hour', sent_at) AS slot, count(DISTINCT entity_id) AS n
+             FROM team_docs
+             WHERE status <> 'deleted' AND document_type IN ('buyer_request', 'property_listing') AND sent_at >= %s AND sent_at < %s
              GROUP BY 1, 2
            )
            SELECT document_type, extract(isodow FROM slot)::int AS weekday,
                   extract(hour FROM slot)::int AS hour, sum(n)::bigint AS n
            FROM hourly
-           GROUP BY 1, 2, 3''', [low, high, *scope_params]).fetchall()
+           GROUP BY 1, 2, 3''', [low, high]).fetchall()
     by_type = {
         'buyer_request': [[0] * 24 for _ in range(7)],
         'property_listing': [[0] * 24 for _ in range(7)],
@@ -327,11 +332,16 @@ def _imports_version():
 @router.get('/overview')
 def overview(period: Literal['week', 'last_week', 'month', 'last_month', 'last30', 'custom'] = DEFAULT_PERIOD,
              date_from: str = '', date_to: str = '', refresh: bool = False):
-    return daily_snapshot(workspace_id(), ('overview', 2, period, date_from, date_to),
-                          lambda: compute_overview(period, date_from, date_to), refresh=refresh)
+    return overview_snapshot(period, date_from, date_to, refresh)
 
 
-def compute_overview(period, date_from, date_to):
+def overview_snapshot(period, date_from, date_to, refresh=False, conn=None):
+    return daily_snapshot(workspace_id(), ('overview', 3, period, date_from, date_to),
+                          lambda: compute_overview(period, date_from, date_to, conn), refresh=refresh)
+
+
+def compute_overview(period, date_from, date_to, loaded=None):
+    """``loaded``: a connection that already ran load_team_docs (market_report shares its read with this one)."""
     info = resolve_period(period, date_from, date_to)
     start, end = info['start'], info['end']
     low, high = bounds(start, end)
@@ -339,12 +349,14 @@ def compute_overview(period, date_from, date_to):
     custom_label = pretty_day(start) if start == end else f'{pretty_day(start)} – {pretty_day(end)}'
     labels = {**PERIOD_LABELS, 'custom': custom_label}
     phrases = {**PERIOD_PHRASES, 'custom': f'on {custom_label}' if start == end else f'from {custom_label}'}
-    with connect() as conn:
+    with nullcontext(loaded) if loaded else connect() as conn:
         ws = workspace_id()
         scope_sql, scope_params = document_scope_filter(conn)
+        if not loaded:
+            load_team_docs(conn)
         buyer_daily = _daily(conn, 'buyer_request', start, end)
         listing_daily = _daily(conn, 'property_listing', start, end)
-        posting_activity = _posting_activity(conn, low, high, scope_sql, scope_params)
+        posting_activity = _posting_activity(conn, low, high)
         kpi = {
             'buyers': _distinct(conn, 'buyer_request', start, end),
             'listings': _distinct(conn, 'property_listing', start, end),
@@ -356,53 +368,39 @@ def compute_overview(period, date_from, date_to):
                  'this_month': _distinct(conn, 'buyer_request', *month_bounds(today))}
         categories = [{'key': row['k'], 'label': CATEGORY_LABELS.get(row['k'], row['k']), 'value': row['n']} for row in conn.execute(
             '''SELECT coalesce(d.primary_category, 'unknown') AS k, count(DISTINCT d.entity_id) AS n
-               FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'buyer_request'
-                 AND e.status <> 'deleted' AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + ' GROUP BY 1 ORDER BY 2 DESC, 1', [low, high, *scope_params]).fetchall()]
+               FROM team_docs d
+               WHERE d.document_type = 'buyer_request' AND d.status <> 'deleted' AND d.sent_at >= %s AND d.sent_at < %s GROUP BY 1 ORDER BY 2 DESC, 1''', [low, high]).fetchall()]
         transactions = [{'key': row['k'], 'label': TRANSACTION_LABELS.get(row['k'], row['k']), 'value': row['n']} for row in conn.execute(
             '''SELECT d.transaction_type AS k, count(DISTINCT d.entity_id) AS n
-               FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'buyer_request'
-                 AND e.status <> 'deleted' AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + ' GROUP BY 1 ORDER BY 2 DESC', [low, high, *scope_params]).fetchall()]
+               FROM team_docs d
+               WHERE d.document_type = 'buyer_request' AND d.status <> 'deleted' AND d.sent_at >= %s AND d.sent_at < %s GROUP BY 1 ORDER BY 2 DESC''', [low, high]).fetchall()]
         locations = conn.execute(
             '''SELECT loc AS k, count(DISTINCT d.entity_id) AS n
-               FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
+               FROM team_docs d
                CROSS JOIN LATERAL unnest(d.locations) AS loc
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'buyer_request'
-                 AND e.status <> 'deleted' AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + ' GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 80',
-            [low, high, *scope_params]).fetchall()
+               WHERE d.document_type = 'buyer_request' AND d.status <> 'deleted' AND d.sent_at >= %s AND d.sent_at < %s GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 80''', [low, high]).fetchall()
         locations = [row for row in locations if is_place(row['k'])][:40]
         demand_locations = {row['k']: row['n'] for row in locations}
         stock_by_category = {row['k']: row['n'] for row in conn.execute(
             '''SELECT coalesce(d.primary_category, 'unknown') AS k, count(DISTINCT d.entity_id) AS n
-               FROM xm.documents d JOIN xm.entities e ON e.entity_id = d.entity_id JOIN xm.raw_messages r ON r.id=d.raw_message_id
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'property_listing'
-                 AND e.status = 'ready' ''' + scope_sql + ' GROUP BY 1', scope_params).fetchall()}
+               FROM team_docs d
+               WHERE d.document_type = 'property_listing' AND d.status = 'ready' GROUP BY 1''').fetchall()}
         stock_by_location = {row['k']: row['n'] for row in conn.execute(
             '''SELECT loc AS k, count(DISTINCT d.entity_id) AS n
-               FROM xm.documents d JOIN xm.entities e ON e.entity_id = d.entity_id JOIN xm.raw_messages r ON r.id=d.raw_message_id
+               FROM team_docs d
                CROSS JOIN LATERAL unnest(d.locations) AS loc
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'property_listing'
-                 AND e.status = 'ready' AND loc = ANY(%s)''' + scope_sql + ' GROUP BY 1', [list(demand_locations), *scope_params]).fetchall()} if demand_locations else {}
+               WHERE d.document_type = 'property_listing' AND d.status = 'ready' AND loc = ANY(%s) GROUP BY 1''', [list(demand_locations)]).fetchall()} if demand_locations else {}
         budget_rows = conn.execute(
             '''SELECT DISTINCT ON (d.entity_id) d.transaction_type, d.price_min, d.price_max, d.price_basis,
                       d.rent_price_min, d.rent_price_max, d.rent_price_basis
-               FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id JOIN xm.entities e ON e.entity_id = d.entity_id
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active AND d.document_type = 'buyer_request'
-                 AND e.status <> 'deleted' AND r.sent_at >= %s AND r.sent_at < %s''' + scope_sql + '''
-               ORDER BY d.entity_id, r.sent_at DESC''', [low, high, *scope_params]).fetchall()
+               FROM team_docs d
+               WHERE d.document_type = 'buyer_request' AND d.status <> 'deleted' AND d.sent_at >= %s AND d.sent_at < %s
+               ORDER BY d.entity_id, d.sent_at DESC''', [low, high]).fetchall()
         status_rows = conn.execute(
-            # Calculate ownership once; a correlated IN can rescan the chat
-            # archive for every entity when the company has many records.
-            '''WITH owned_entities AS MATERIALIZED (
-                 SELECT DISTINCT d.entity_id FROM xm.documents d
-                 JOIN xm.raw_messages r ON r.id=d.raw_message_id
-                 WHERE d.company_id=current_setting('xm.workspace_id') AND d.active ''' + scope_sql + ''')
-               SELECT e.document_type,e.status,count(*) AS n FROM xm.entities e
-               WHERE e.company_id=%s AND e.entity_id IN (SELECT entity_id FROM owned_entities)
-               GROUP BY 1,2''', [*scope_params,ws]).fetchall()
-        match_daily = _match_counts(conn, start, end)
-        match_prev = _match_counts(conn, info['prev_start'], info['prev_end'])
+            'SELECT document_type, status, count(DISTINCT entity_id) AS n FROM team_docs WHERE entity_id IS NOT NULL GROUP BY 1, 2').fetchall()
+        match_all = _match_counts(conn, info['prev_start'], end)
+        match_daily = {day: values for day, values in match_all.items() if day >= start}
+        match_prev = {day: values for day, values in match_all.items() if day <= info['prev_end']}
         pref = conn.execute('SELECT listing_group_by FROM xm.app_preferences WHERE company_id = %s', (ws,)).fetchone()
         group_by = pref['listing_group_by'] if pref else 'sender'
         from workspace_cache import grouped_listing_documents, grouping
@@ -412,9 +410,7 @@ def compute_overview(period, date_from, date_to):
                 FROM xm.document_groups g {grouped_listing_documents(group_by)} JOIN xm.raw_messages r ON r.id=d.raw_message_id{group_join}
                 WHERE g.company_id = current_setting('xm.workspace_id') AND g.document_type = 'property_listing' AND g.status = 'ready' AND d.active
                 ''' + scope_sql + ' GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10', scope_params).fetchall()
-        latest = conn.execute(
-            '''SELECT max(r.sent_at)::date AS day FROM xm.documents d JOIN xm.raw_messages r ON r.id = d.raw_message_id
-               WHERE d.company_id = current_setting('xm.workspace_id') AND d.active''' + scope_sql, scope_params).fetchone()
+        latest = conn.execute('SELECT max(sent_at)::date AS day FROM team_docs').fetchone()
     bucket, labels_x, buyers_series = bucket_series(buyer_daily, start, end)
     _, _, listings_series = bucket_series(listing_daily, start, end)
     match_days = {day: values[0] for day, values in match_daily.items()}
@@ -439,6 +435,8 @@ def compute_overview(period, date_from, date_to):
                     'custom': match_custom_total}, 'status': status,
     }
     prev_total = sum(values[0] for values in match_prev.values())
+    # Hot + Warm of the period before: Custom alternatives are far more numerous and are reported apart.
+    main_prev = sum(total - custom for total, _, custom in match_prev.values())
     return {
         'period': {'key': period, 'label': labels[period], 'date_from': start.isoformat(), 'date_to': end.isoformat(),
                    'compare_from': info['prev_start'].isoformat(), 'compare_to': info['prev_end'].isoformat(),
@@ -461,6 +459,6 @@ def compute_overview(period, date_from, date_to):
         'status': {side: {key: counts.get(key, 0) for key in ('ready', 'on_hold', 'sold', 'deleted')} for side, counts in status.items()},
         'top_sales': {'group_by': group_by, 'rows': [{'key': row['k'], 'label': sales_label(group_by, row['k']),
                                                          'contact_name': row['contact_name'], 'value': row['n']} for row in top_sales]},
-        'matches': ctx['matches'],
+        'matches': {**ctx['matches'], 'main_prev': main_prev},
         'insights': make_insights(ctx),
     }

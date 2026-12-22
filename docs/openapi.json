@@ -3583,6 +3583,83 @@
         }
       }
     },
+    "/dashboard/report": {
+      "get": {
+        "summary": "Report",
+        "operationId": "report_dashboard_report_get",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "week",
+                "last_week",
+                "month",
+                "last_month",
+                "last30",
+                "custom"
+              ],
+              "type": "string",
+              "default": "last_week",
+              "title": "Period"
+            }
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Date From"
+            }
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Date To"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Home: the whole market and the own team in one answer. ``enabled`` false = team only (``XM_MARKET_REPORT=0``)."
+      }
+    },
     "/dashboard/export.pdf": {
       "get": {
         "summary": "Export Pdf",

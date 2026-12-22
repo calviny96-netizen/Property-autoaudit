@@ -712,6 +712,8 @@ from stock import router as stock_router
 app.include_router(stock_router)
 from dashboard import router as dashboard_router
 app.include_router(dashboard_router)
+from market_report import router as market_report_router
+app.include_router(market_report_router)
 from dashboard_pdf import router as dashboard_pdf_router
 app.include_router(dashboard_pdf_router)
 from team import router as team_router

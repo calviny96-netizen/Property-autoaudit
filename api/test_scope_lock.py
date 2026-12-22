@@ -128,6 +128,7 @@ class CompanyLockTests(ServerTestCase):
 
         self.lock_company()
         plans = {}
+        team_reads = []
 
         @contextmanager
         def observed_connection(endpoint):
@@ -138,6 +139,8 @@ class CompanyLockTests(ServerTestCase):
 
                     def execute(self, sql, params=None, *args, **kwargs):
                         normalized = ' '.join(str(sql).split())
+                        if 'INSERT INTO team_docs' in normalized:
+                            team_reads.append(endpoint)
                         if 'SELECT e.document_type,e.status,count(*) AS n FROM xm.entities e' in normalized:
                             # Explain the endpoint's actual statement and
                             # parameters, so this check cannot drift from it.
@@ -153,7 +156,9 @@ class CompanyLockTests(ServerTestCase):
             overview = self.overview()
         self.assertEqual((sum(summary['buyer'].values()), sum(summary['listing'].values())), (1, 1))
         self.assertEqual((overview['status']['buyer']['ready'], overview['status']['listing']['ready']), (1, 1))
-        self.assertEqual(set(plans), {'summary', 'dashboard'})
+        self.assertEqual(set(plans), {'summary'})
+        # Home reads the team's documents once and counts every figure from that copy.
+        self.assertEqual(team_reads, ['dashboard'])
 
         def nodes(plan):
             yield plan

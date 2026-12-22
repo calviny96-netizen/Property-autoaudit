@@ -6,6 +6,8 @@ import { ArrowRight, Boxes, ChevronRight, FileDown, Lightbulb, RefreshCw, Sparkl
 import dynamic from 'next/dynamic';
 import { colors, statusColors } from '@/components/charts/palette';
 import { EmptyState, ErrorNotice, FilterGroup, IdChip, PageHeader, Panel, Segmented, SkeletonChart, StatCard, StatusBadge } from '@/components/app/primitives';
+import { BuyRentSplit, PostingHeatmap } from '@/components/app/dashboard-panels';
+import { Highlights, MarketView, RegionBars, TeamStock } from '@/components/app/market-view';
 import { AnalysisWindowNotice } from '@/components/app/analysis-window-notice';
 import { DEFAULT_DASHBOARD_PERIOD, PeriodPicker, dashboardPresets, type Period } from '@/components/app/period-picker';
 import { categoryLabel, cleanName, countLabel, displaySender, formatPhone, greeting, number, prettyRange, relativeDate, shiftDay, shortDay, structuredSummary, titleCase, todayWib } from '@/lib/format';
@@ -13,7 +15,7 @@ import { errorMessage, query } from '@/lib/api';
 import { ROUTE_PARAMS, ROUTES, type Navigate } from '@/lib/router';
 import { useCompany, useSession } from '@/lib/session';
 import { useData } from '@/lib/use-data';
-import type { Dashboard, MatchStatus, RecentResponse, Stats } from '@/lib/types';
+import type { Dashboard, HomeReport, MatchStatus, RecentResponse, Stats } from '@/lib/types';
 import { useApi } from '@/lib/workspace-context';
 
 const BarsChart = dynamic(() => import('@/components/charts/charts').then((charts) => charts.BarsChart), { ssr: false });
@@ -57,6 +59,8 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
     const to = params?.get(ROUTE_PARAMS.to) || from;
     return ISO_DAY.test(from) && ISO_DAY.test(to) ? { preset: 'custom', from, to } : DEFAULT_DASHBOARD_PERIOD;
   });
+  /** Market = everyone in the uploaded chats; team = the Sales watchlist or keywords of the company. */
+  const [view, setView] = useState<'market' | 'team'>('market');
   const [budgetKind, setBudgetKind] = useState<'sale' | 'rent'>('sale');
   const [exporting, setExporting] = useState(false);
   const periodQuery = query({ period: period.preset === 'custom' ? 'custom' : period.preset, date_from: period.preset === 'custom' ? period.from : undefined, date_to: period.preset === 'custom' ? period.to : undefined });
@@ -64,11 +68,17 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
   const overview = useData((signal) => {
     const force = forceOverview.current;
     forceOverview.current = false;
-    return api.get<Dashboard>(`/dashboard/overview?${periodQuery}${force ? '&refresh=true' : ''}`, signal)
+    return api.get<HomeReport>(`/dashboard/report?${periodQuery}${force ? '&refresh=true' : ''}`, signal)
       .then((value) => ({ scopeKey, value }));
   }, [scopeKey, period.preset, period.from, period.to], !!company);
   const { error, loading, reload } = overview;
-  const data = overview.data?.scopeKey === scopeKey ? overview.data.value : undefined;
+  const report = overview.data?.scopeKey === scopeKey ? overview.data.value : undefined;
+  const data = report?.overview;
+  const { market, team } = report ?? {};
+  // The server can switch the market view off; Home is then the team dashboard it always was.
+  const showMarket = view === 'market' && report?.enabled !== false;
+  const teamScope = !team ? '' : team.everyone ? 'every message, because no company keywords are set'
+    : team.mode === 'sales' ? `messages with one of the ${countLabel(team.numbers, 'number')} in your Sales watchlist` : `messages with your keywords: ${team.terms.join(', ')}`;
   // A ring with a single "Ready" slice says nothing: show the status split only when something is on hold or sold.
   const hasStatusMix = !!data && ['listing', 'buyer'].some((side) => {
     const counts = data.status[side as 'listing' | 'buyer'];
@@ -77,7 +87,10 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
 
   const canUpload = !!company?.permissions.upload_data;
   const trendLabels = useMemo(() => (data ? data.trend.labels.map((iso) => labelFor(iso, data.period.bucket)) : []), [data]);
-  const empty = !!data && data.kpi.buyers === 0 && data.kpi.listings === 0 && data.kpi.matches === 0;
+  const empty = showMarket
+    ? !!market && market.cards.buyers.value === 0 && market.cards.listings.value === 0
+    : !!data && data.kpi.buyers === 0 && data.kpi.listings === 0 && data.kpi.matches === 0;
+  const latestDate = showMarket ? market?.latest_data_date : data?.latest_data_date;
   const displayName = user.display_name.trim();
   const first = (displayName === displayName.toLowerCase() ? titleCase(displayName) : displayName).split(/\s+/)[0] || 'there';
   const matchCounts = data ? { hot: data.matches.hot, warm: data.matches.warm, custom: data.matches.custom ?? 0 } : null;
@@ -111,8 +124,8 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
   }
 
   function jumpToLatest() {
-    if (!data?.latest_data_date) return;
-    setPeriod({ preset: 'custom', from: shiftDay(data.latest_data_date, -29), to: data.latest_data_date });
+    if (!latestDate) return;
+    setPeriod({ preset: 'custom', from: shiftDay(latestDate, -29), to: latestDate });
   }
 
   return (
@@ -145,22 +158,33 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
           : undefined}>
           <PeriodPicker value={period} presets={dashboardPresets()} onChange={setPeriod} max={todayWib()} label="Period" />
         </FilterGroup>
+        {report?.enabled !== false && (
+          <FilterGroup label="Show" hint={showMarket
+            ? <>Everyone who posts in your WhatsApp chats{market ? <>: <strong className="font-semibold text-foreground">{number(market.source.messages)}</strong> messages from {countLabel(market.source.chats, 'chat')}</> : null}</>
+            : teamScope ? <>Only {teamScope}</> : undefined}>
+            <Segmented label="Whose messages to show" value={view} onChange={setView} options={[{ id: 'market', label: 'Market' }, { id: 'team', label: 'Our team' }]} />
+          </FilterGroup>
+        )}
       </Panel>
 
       <ErrorNotice message={error} onRetry={reload} />
       {/* Data older than the analysis window (last months by default) is stored but not analysed yet. */}
       <AnalysisWindowNotice periodStart={data?.period.date_from ?? period.from} />
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+      {loading && !data && <p className="text-caption text-muted" aria-live="polite">The first visit of the day reads every chat of this period and can take up to a minute. After that it opens right away.</p>}
+
+      {showMarket && <MarketView market={market} facts={report?.facts} loading={loading && !data} empty={empty} />}
+
+      {!showMarket && <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         <StatCard label="Buyer requests" value={data?.kpi.buyers ?? 0} icon={<Users />} tone="indigo" change={data ? data.kpi.buyers_change : undefined} loading={loading && !data} hint="The same message counts once" />
-        <StatCard label="New listings" value={data?.kpi.listings ?? 0} icon={<Boxes />} tone="cyan" change={data ? data.kpi.listings_change : undefined} loading={loading && !data} />
-        <StatCard label="New matches" value={data?.kpi.matches ?? 0} icon={<Sparkles />} tone="hot" change={data ? data.kpi.matches_change : undefined} loading={loading && !data}
+        <StatCard label="Listings posted" value={data?.kpi.listings ?? 0} icon={<Boxes />} tone="cyan" change={data ? data.kpi.listings_change : undefined} loading={loading && !data} />
+        <StatCard label={team ? 'Hot + Warm matches' : 'New matches'} value={(team ? team.cards.matches.value : data?.kpi.matches) ?? 0} icon={<Sparkles />} tone="hot" change={team ? team.cards.matches.change : data ? data.kpi.matches_change : undefined} loading={loading && !data}
           hint={matchCounts ? <StatusCounts {...matchCounts} /> : undefined} onPress={() => navigate?.(ROUTES.recent)} />
         <StatCard label="Ready listings" value={data?.status.listing.ready ?? 0} icon={<TrendingUp />} tone="green" loading={loading && !data}
           hint={data ? `${number(data.status.listing.on_hold)} on hold · ${number(data.status.listing.sold)} sold` : undefined} />
-      </div>
+      </div>}
 
-      {data && !empty && (
+      {data && !empty && !showMarket && (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-muted">
           <span className="font-semibold text-foreground">Unique buyer requests</span>
           <span>This week <strong className="font-semibold text-foreground tabular-nums">{number(data.quick.this_week)}</strong></span>
@@ -172,16 +196,16 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
       {empty && (
         <Panel>
           <EmptyState title="No data in this period"
-            description={data?.latest_data_date
-              ? `Your latest data is from ${prettyRange(data.latest_data_date, data.latest_data_date)}. Pick another period or jump to the last 30 days of data.`
+            description={latestDate
+              ? `Your latest data is from ${prettyRange(latestDate, latestDate)}. Pick another period or jump to the last 30 days of data.`
               : 'Upload a WhatsApp chat export to see your numbers here.'}
-            action={data?.latest_data_date
+            action={latestDate
               ? <Button onPress={jumpToLatest}>Show latest data</Button>
               : canUpload ? <Button onPress={() => navigate?.(ROUTES.upload)}><UploadCloud className="size-4" aria-hidden="true" />Upload chat</Button> : undefined} />
         </Panel>
       )}
 
-      {data?.posting_activity && !empty && (
+      {data?.posting_activity && !empty && !showMarket && (
         <Panel title="WhatsApp posting activity"
           description="By weekday and hour sent (WIB) for the selected period. Each buyer request or listing counts once per calendar hour."
           bodyClassName="space-y-6">
@@ -190,21 +214,23 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
         </Panel>
       )}
 
-      {data && data.insights.length > 0 && !empty && (
-        <Panel title={<span className="flex items-center gap-2"><Lightbulb className="size-5 text-warning" aria-hidden="true" />Highlights</span>} description="Worked out from the data of this period.">
-          <ul className="space-y-2.5">
-            {data.insights.map((line) => (
-              <li key={line} className="flex gap-2.5 text-body"><ChevronRight className="mt-1 size-4 shrink-0 text-accent" aria-hidden="true" />{line}</li>
-            ))}
-          </ul>
-        </Panel>
-      )}
+      {data && !empty && !showMarket && (report?.facts
+        ? <Highlights facts={report.facts.filter((fact) => fact.kind === 'stale')} />
+        : data.insights.length > 0 && (
+          <Panel title={<span className="flex items-center gap-2"><Lightbulb className="size-5 text-warning" aria-hidden="true" />Highlights</span>} description="Worked out from the data of this period.">
+            <ul className="space-y-2.5">
+              {data.insights.map((line) => (
+                <li key={line} className="flex gap-2.5 text-body"><ChevronRight className="mt-1 size-4 shrink-0 text-accent" aria-hidden="true" />{line}</li>
+              ))}
+            </ul>
+          </Panel>
+        ))}
 
-      {(data || error) && <RecentFeed key={scopeKey} onOpen={() => navigate?.(ROUTES.recent)} />}
+      {!showMarket && (data || error) && <RecentFeed key={scopeKey} onOpen={() => navigate?.(ROUTES.recent)} />}
 
       {loading && !data && <div className="grid gap-6 lg:grid-cols-2">{[0, 1, 2, 3].map((n) => <SkeletonChart key={n} />)}</div>}
 
-      {data && !empty && (
+      {data && !empty && !showMarket && (
         <div className="grid gap-6 lg:grid-cols-2">
           <Panel className="lg:col-span-2" title="New matches" description={`Pairs found from your uploads, per ${data.period.bucket === 'week' ? 'week' : 'day'}.`}>
             {data.kpi.matches ? (
@@ -223,8 +249,8 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
             <TrendChart labels={trendLabels} height={260} ariaLabel="Line chart of buyer requests over time" series={[{ label: 'Buyer requests', data: data.trend.buyers, color: colors.blue }]} />
           </Panel>
 
-          <Panel title="New listings" description={`Unique listings posted per ${data.period.bucket === 'week' ? 'week' : 'day'}.`}>
-            <TrendChart labels={trendLabels} height={260} ariaLabel="Line chart of new listings over time" series={[{ label: 'New listings', data: data.trend.listings, color: colors.cyan }]} />
+          <Panel title="Listings posted" description={`Unique listings posted per ${data.period.bucket === 'week' ? 'week' : 'day'}.`}>
+            <TrendChart labels={trendLabels} height={260} ariaLabel="Line chart of listings posted over time" series={[{ label: 'Listings posted', data: data.trend.listings, color: colors.cyan }]} />
           </Panel>
 
           <Panel title="Most wanted property types" description="Property types in the buyer requests of this period, and whether buyers want to buy or rent.">
@@ -237,7 +263,7 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
           </Panel>
 
           <Panel title="Most wanted locations" description="Buyers asking for a location compared with the ready listings there.">
-            {data.locations.length ? (
+            {team ? <RegionBars rows={team.regions} /> : data.locations.length ? (
               <BarsChart horizontal height={Math.max(260, data.locations.length * 46)} ariaLabel="Bar chart of the most wanted locations compared with ready listings"
                 labels={data.locations.map((item) => item.label)}
                 series={[{ label: 'Buyers', data: data.locations.map((item) => item.value), color: colors.blue }, { label: 'Ready listings', data: data.locations.map((item) => item.stock), color: colors.cyan }]} />
@@ -252,7 +278,8 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
           </Panel>
 
 
-          <Panel title="Opportunities" description="Wanted by buyers, but with fewer than three ready listings per buyer. Good places to look for new listings.">
+          {/* The market view lists the shortages against everyone's demand; the team's own few buyers cannot show them. */}
+          {!team && <Panel title="Opportunities" description="Wanted by buyers, but with fewer than three ready listings per buyer. Good places to look for new listings.">
             {data.gap_categories.length === 0 && data.gap_locations.length === 0 ? (
               <EmptyState compact icon={<Target />} title="Stock covers the demand" description="Every property type and location buyers asked for has enough ready listings." />
             ) : (
@@ -262,7 +289,9 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
                 <GapList title="Locations" rows={data.gap_locations} />
               </>
             )}
-          </Panel>
+          </Panel>}
+
+          {team && <TeamStock team={team} />}
 
           <Panel title="Listings per sales" description={{
             sender: 'Ready listings grouped by who posted them.',
@@ -300,86 +329,6 @@ export default function DashboardPage({ navigate, params }: { navigate?: Navigat
       )}
 
       <p className="text-center text-caption text-muted">Dates and times are in WIB. Weeks start on Monday.</p>
-    </div>
-  );
-}
-
-const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-const HOURS = Array.from({ length: 24 }, (_, hour) => hour);
-const clockHour = (hour: number) => String(hour).padStart(2, '0');
-
-function PostingHeatmap({ title, counts, color }: { title: string; counts: number[][]; color: string }) {
-  const totals = HOURS.map((hour) => counts.reduce((sum, day) => sum + day[hour], 0));
-  const peak = Math.max(...totals);
-  const busiestHours = HOURS.filter((hour) => totals[hour] === peak);
-  const maxCell = Math.max(...counts.flat());
-  return (
-    <section className="min-w-0 space-y-2">
-      <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-      {peak > 0 ? (
-        <>
-          <p className="text-sm text-muted">
-            Busiest {busiestHours.length === 1 ? 'hour' : 'hours'}{' '}
-            <strong className="text-foreground">
-              {busiestHours.length === 24 ? 'All 24 hours' : busiestHours.map((hour) => (
-                `${clockHour(hour)}:00–${clockHour(hour)}:59`
-              )).join(', ')} WIB
-            </strong>{' '}
-            · {number(peak)} {busiestHours.length > 1 ? 'each' : 'total'}
-          </p>
-          {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Keyboard users need to reach the scroll container. */}
-          <section className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-accent" tabIndex={0} aria-label={`${title} heatmap, scroll to see all hours`}>
-            <table className="w-full min-w-max border-separate border-spacing-1 text-center text-xs tabular-nums">
-              <caption className="sr-only">{title} by weekday and hour in WIB</caption>
-              <thead>
-                <tr>
-                  <th scope="col" className="text-left font-medium text-muted">Day</th>
-                  {HOURS.map((hour) => <th key={hour} scope="col" className="min-w-8 font-medium text-muted">{clockHour(hour)}</th>)}
-                </tr>
-              </thead>
-              <tbody>
-                {WEEKDAYS.map((day, index) => (
-                  <tr key={day}>
-                    <th scope="row" className="pr-1 text-left font-medium text-muted">{day}</th>
-                    {counts[index].map((count, hour) => (
-                      <td key={hour} className={`h-7 rounded px-1 ${count ? 'font-medium text-foreground' : 'bg-default text-muted'}`}
-                        style={count ? { backgroundColor: `color-mix(in srgb, ${color} ${12 + 36 * count / maxCell}%, transparent)` } : undefined}
-                        title={`${day} ${clockHour(hour)}:00–${clockHour(hour)}:59 WIB · ${number(count)}`}>
-                        {number(count)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
-          <p className="text-caption text-muted">Darker cells show more activity within this heatmap.</p>
-        </>
-      ) : <p className="text-sm text-muted">No posts in this period.</p>}
-    </section>
-  );
-}
-
-/** Buy vs rent share of the buyer requests, as one bar with both numbers. */
-function BuyRentSplit({ rows }: { rows: { key: string; label: string; value: number }[] }) {
-  const total = rows.reduce((sum, row) => sum + row.value, 0) || 1;
-  const palette: Record<string, string> = { sale: colors.blue, rent: colors.teal, both: colors.violet, unknown: colors.slate };
-  return (
-    <div>
-      <p className="mb-2 text-sm font-semibold text-foreground">Buy or rent</p>
-      <div className="flex h-3 overflow-hidden rounded-full bg-default" role="presentation">
-        {rows.map((row) => <div key={row.key} style={{ width: `${(row.value / total) * 100}%`, background: palette[row.key] ?? colors.slate }} />)}
-      </div>
-      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm">
-        {rows.map((row) => (
-          <li key={row.key} className="flex items-center gap-1.5">
-            <span aria-hidden="true" className="size-2.5 rounded-full" style={{ background: palette[row.key] ?? colors.slate }} />
-            <span className="font-medium">{row.label}</span>
-            <span className="font-bold tabular-nums">{number(row.value)}</span>
-            <span className="text-muted tabular-nums">{Math.round((row.value / total) * 100)}%</span>
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }

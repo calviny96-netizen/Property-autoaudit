@@ -91,6 +91,7 @@ Repo juga menyimpan [snapshot OpenAPI](openapi.json) dan [panduan autentikasi](A
 | GET | `/api/stock/log` | Stock Log |
 | GET | `/api/stock/export` | Export Listings |
 | GET | `/api/dashboard/overview` | Overview |
+| GET | `/api/dashboard/report` | Report |
 | GET | `/api/dashboard/export.pdf` | Export Pdf |
 | GET | `/api/team/features` | List Features |
 | GET | `/api/team/users` | List Members |

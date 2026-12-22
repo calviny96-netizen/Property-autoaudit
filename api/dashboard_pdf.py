@@ -1,5 +1,7 @@
 """Dashboard -> Export PDF: the Home page of one period as an Indonesian A4 report.
 
+The report itself is drawn by ``market_pdf``; the team-only layout below is kept for ``XM_MARKET_REPORT=0``.
+
 The figures come from ``dashboard.compute_overview``; the two listing sections (active listings per
 sales, posting-date analysis) are read here. Charts are drawn straight on the canvas so every bar
 and point carries its value. Page numbers ("Hal. N dari M") are filled after layout.
@@ -890,11 +892,20 @@ def safe_name(text):
 def export_pdf(period: Literal['week', 'last_week', 'month', 'last_month', 'last30', 'custom'] = 'last_week',
                date_from: str = '', date_to: str = ''):
     info = resolve_period(period, date_from, date_to)
-    data = overview(period, date_from, date_to)
-    with connect() as conn:
-        from company import company_row
-        company = company_row(conn)
-        sales = ready_listings_by_sales(conn, company['listing_group_by'] or 'sender')
-    content = render(data, sales, company['company_name'])
+    import market_report
+    from company import company_row
+    if market_report.enabled():
+        # The very snapshot Home shows: market demand next to the team's own stock.
+        import market_pdf
+        data = market_report.report_snapshot(period, date_from, date_to)
+        with connect() as conn:
+            company = company_row(conn)
+        content = market_pdf.render(data, company['company_name'])
+    else:
+        data = overview(period, date_from, date_to)
+        with connect() as conn:
+            company = company_row(conn)
+            sales = ready_listings_by_sales(conn, company['listing_group_by'] or 'sender')
+        content = render(data, sales, company['company_name'])
     filename = f"Laporan-Dashboard-{safe_name(company['company_name'])}-{info['start'].isoformat()}_{info['end'].isoformat()}.pdf"
     return Response(content, media_type='application/pdf', headers={'Content-Disposition': f'attachment; filename="{filename}"'})

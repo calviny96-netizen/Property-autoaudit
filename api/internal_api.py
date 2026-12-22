@@ -9,7 +9,7 @@ from db import connect
 
 # Keep account administration, deployment and credential management session-only.
 READ_PATHS = {
-    '/admin/companies', '/stats', '/dashboard/overview',
+    '/admin/companies', '/stats', '/dashboard/overview', '/dashboard/report',
     '/stock/overview', '/stock/log', '/stock/export', '/company/settings',
     '/workspace', '/workspace/groups', '/workspace/dates', '/entities/lookup',
     '/entities/summary', '/matches/recent', '/matches/recent/days',

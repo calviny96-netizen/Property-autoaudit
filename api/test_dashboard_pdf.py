@@ -92,7 +92,7 @@ class ExportTests(ServerTestCase):
         pages = len(PdfReader(BytesIO(custom)).pages)
         self.assertGreaterEqual(pages, 2)
         self.assertIn(f'Hal. 1 dari {pages}', PdfReader(BytesIO(custom)).pages[0].extract_text())
-        self.assertIn('Laporan Dashboard', PdfReader(BytesIO(custom)).pages[0].extract_text())
+        self.assertIn('Permintaan market dan stok tim', PdfReader(BytesIO(custom)).pages[0].extract_text())
 
     def test_content_type_filename_and_bad_period(self):
         import urllib.request
